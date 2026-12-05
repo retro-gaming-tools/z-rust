@@ -171,19 +171,22 @@ pub fn find_resource(cpu: &Cpu, kind: u32, id: u32) -> Option<(u32, u32)> {
     };
     let kinds = find(root, Some(kind)).filter(|at| at & SUBFOLDER != 0)?;
     let ids = find(root + (kinds & !SUBFOLDER), Some(id)).filter(|at| at & SUBFOLDER != 0)?;
-    // Of the languages a resource comes in, the game's own is taken, or else the first.
+    // Of the languages a resource comes in, the disc's is taken, else English,
+    // else the first.
     let languages = root + (ids & !SUBFOLDER);
-    let in_language = (0..cpu.r16(languages + 14) as u32)
-        .map(|index| languages + 16 + (cpu.r16(languages + 12) as u32 + index) * 8)
-        .find(|&entry| cpu.r32(entry) & PRIMARY_LANGUAGE == LANGUAGE & PRIMARY_LANGUAGE)
-        .map(|entry| cpu.r32(entry + 4));
-    let data = in_language.or_else(|| find(languages, None)).filter(|at| at & SUBFOLDER == 0)?;
+    let in_language = |wanted: u32| {
+        (0..cpu.r16(languages + 14) as u32)
+            .map(|index| languages + 16 + (cpu.r16(languages + 12) as u32 + index) * 8)
+            .find(|&entry| cpu.r32(entry) & PRIMARY_LANGUAGE == wanted & PRIMARY_LANGUAGE)
+            .map(|entry| cpu.r32(entry + 4))
+    };
+    let data = in_language(cpu.host.language).or_else(|| in_language(ENGLISH)).or_else(|| find(languages, None)).filter(|at| at & SUBFOLDER == 0)?;
     Some((base + cpu.r32(root + data), cpu.r32(root + data + 4)))
 }
 
-/// The language the game is shown in: English. Its low ten bits name the
-/// language, and the rest the country.
-pub const LANGUAGE: u32 = 0x409;
+/// English as Windows numbers it, the language unless the disc is in another.
+pub const ENGLISH: u32 = 0x409;
+/// The bits of a language's number that name the language, not the country.
 const PRIMARY_LANGUAGE: u32 = 0x3ff;
 
 /// An entry's words without the `&` that marks its letter on a menu bar, and

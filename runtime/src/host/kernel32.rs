@@ -687,7 +687,7 @@ pub fn find(name: &str) -> Option<GuestFn> {
         "InterlockedIncrement" 1 |cpu| { let at = cpu.arg(0); let value = cpu.r32(at).wrapping_add(1); cpu.w32(at, value); value }
         "InterlockedDecrement" 1 |cpu| { let at = cpu.arg(0); let value = cpu.r32(at).wrapping_sub(1); cpu.w32(at, value); value }
         "OutputDebugStringA" 1 |cpu| { if cpu.trace { println!("  debug: {}", cpu.string(cpu.arg(0)).trim_end()); } 0 }
-        "GetSystemDefaultLangID" 0 |_cpu| { 0x409 }
+        "GetSystemDefaultLangID" 0 |cpu| { cpu.host.language }
         "CompareStringA" 6 |cpu| {
             const IGNORE_CASE: u32 = 1;
             let (flags, first, first_count, second, second_count) = (cpu.arg(1), cpu.arg(2), cpu.arg(3), cpu.arg(4), cpu.arg(5));

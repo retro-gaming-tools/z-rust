@@ -99,6 +99,32 @@ fn a_disc_chosen_by_a_file_in_it_is_its_folder() {
 }
 
 #[test]
+fn a_dos_discs_language_is_its_logo_videos() {
+    let switch = |held: &'static str| super::dos_language(|file| file == held).map(|language| language.switch);
+    assert_eq!(switch("CUTS/G_LOGO.JV"), Some("/ger"));
+    assert_eq!(switch("CUTS/E_LOGO.JV"), Some("/eng"));
+    assert_eq!(switch("CUTS/F_LOGO.JV"), Some("/fre"));
+    assert_eq!(switch("CUTS/S_LOGO.JV"), Some("/spa"));
+    assert_eq!(switch("CUTS/I_LOGO.JV"), Some("/ita"));
+    assert_eq!(switch("CUTS/F_INTRO.JV"), None);
+    // The program is started in the disc's language, or else in English.
+    let disc = folder("french");
+    touch(&disc.join("cuts").join("f_logo.jv"));
+    assert_eq!(super::dos_arguments(&disc.display().to_string()), "/CD:E /fre");
+    assert_eq!(super::dos_arguments(&folder("silent").display().to_string()), "/CD:E /eng");
+}
+
+#[test]
+fn a_windows_discs_language_is_its_speech_file() {
+    let named = |held: &'static [&str]| super::windows_language(|file| held.contains(&file)).map(|language| language.windows);
+    assert_eq!(named(&["Z/SHEADFF.EXP"]), Some(0x40c));
+    assert_eq!(named(&["Z/SHEADFG.EXP"]), Some(0x407));
+    // English is looked for first, as the program does.
+    assert_eq!(named(&["Z/SHEADFF.EXP", "Z/SHEADFX.EXP"]), Some(0x409));
+    assert_eq!(named(&["Z/MAIN.EXP"]), None);
+}
+
+#[test]
 fn a_folder_without_the_disc_is_refused() {
     let other = folder("other");
     touch(&other.join("README.TXT"));

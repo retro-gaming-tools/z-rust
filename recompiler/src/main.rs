@@ -55,6 +55,9 @@ struct Module {
     file: String,
     base: u32,
     sha256: String,
+    /// `pe::Image::fingerprint` of the file, by which the runtime knows another
+    /// release that the translation fits.
+    fingerprint: (String, String),
     functions: Vec<u32>,
     /// A program, not a DLL: it starts a program of its own, with the DLLs
     /// listed after it.
@@ -163,7 +166,8 @@ fn write_crate(game: &str, info: &Info, modules: &[Module], programs: &[Program]
 
     let mut main = String::from("#![windows_subsystem = \"windows\"]\n\nuse recomp_runtime::{loader, GuestFn};\n\nstatic MODULES: &[loader::Module] = &[\n");
     for module in modules {
-        let _ = writeln!(main, "    loader::Module {{ file: \"{}\", base: {:#x}, sha256: \"{}\", program: {}, name: {:?} }},", module.file, module.base, module.sha256, module.program, version_name(&module.file));
+        let (code, pointers) = &module.fingerprint;
+        let _ = writeln!(main, "    loader::Module {{ file: \"{}\", base: {:#x}, sha256: \"{}\", code: \"{code}\", pointers: \"{pointers}\", program: {}, name: {:?} }},", module.file, module.base, module.sha256, module.program, version_name(&module.file));
     }
     main.push_str("];\n\n/// Each program's functions, from its own crate.\nstatic TABLES: &[&[(u32, GuestFn)]] = &[\n");
     for program in programs {
@@ -534,6 +538,8 @@ fn main() -> ExitCode {
         // The main program stays where it is, because it has no relocations.
         let base = if image.is_dll { FIRST_DLL_BASE + index as u32 * DLL_SPACING } else { image.base };
         image.rebase(base);
+        // Of the file as the player has it, before any patch.
+        let fingerprint = image.fingerprint();
         if let Err(problem) = apply_patches(name, &mut image) {
             eprintln!("{name}: {problem}");
             return ExitCode::FAILURE;
@@ -583,7 +589,7 @@ fn main() -> ExitCode {
             program.chunks.push(text);
         }
         program.modules.push(modules.len());
-        modules.push(Module { file: name.clone(), base, sha256: sha256.clone(), functions, program: !image.is_dll });
+        modules.push(Module { file: name.clone(), base, sha256: sha256.clone(), fingerprint, functions, program: !image.is_dll });
     }
     let known: HashSet<u32> = modules.iter().flat_map(|m| m.functions.iter().copied()).collect();
     let unknown: Vec<String> = overrides.iter().filter(|a| !known.contains(a)).map(|a| format!("f_{a:08x}")).collect();

@@ -879,7 +879,7 @@ impl Sdl {
 fn recognised_version(place: &str) -> Option<String> {
     let path = std::path::Path::new(place);
     let has: Box<dyn Fn(&str) -> bool> = if disc::is_image(path) {
-        let names: Vec<String> = disc::Disc::open(path).ok()?.files().into_iter().map(|entry| entry.path.to_lowercase()).collect();
+        let names: Vec<String> = disc::open_disc(path).ok()?.files().into_iter().map(|entry| entry.path.to_lowercase()).collect();
         Box::new(move |name: &str| {
             let name = name.to_lowercase();
             names.iter().any(|path| *path == name || path.starts_with(&format!("{name}/")))
@@ -888,19 +888,16 @@ fn recognised_version(place: &str) -> Option<String> {
         let folder = place.to_string();
         Box::new(move |name: &str| loader::find_file(&folder, name).is_some())
     };
+    let named = |language: &loader::Language| format!(" ({})", language.name);
     if has("Z/WINZ.EXE") {
-        return Some("Windows 95 version".to_string());
+        // English goes unsaid, as the one release the Windows version came in first.
+        let language = loader::windows_language(|file| has(file)).filter(|language| language.letter != 'E').map(named).unwrap_or_default();
+        return Some(format!("Windows 95 version{language}"));
     }
     if !has("ZED.EXE") && !has("Z.PAC") {
         return None;
     }
-    let language = if has("CUTS/G_LOGO.JV") {
-        " (German)"
-    } else if has("CUTS/E_LOGO.JV") {
-        " (English)"
-    } else {
-        ""
-    };
+    let language = loader::dos_language(|file| has(file)).map(named).unwrap_or_default();
     let gold = if has("HANDBUCH") { ", Gold Games" } else { "" };
     Some(format!("DOS version{language}{gold}"))
 }
@@ -1046,9 +1043,12 @@ fn case_duplicates(folder: &str) -> usize {
     count
 }
 
-/// A warning about the folder, in two short lines, when files of a patch sit beside the ones it
-/// was meant to replace.
-fn folder_warning(folder: &str) -> Option<[String; 2]> {
+/// A warning about the folder or disc image, in two short lines: a release nobody tried, or
+/// else files of a patch beside the ones it was meant to replace.
+fn folder_warning(game: &Game, folder: &str) -> Option<[String; 2]> {
+    if loader::untested_in(game, folder) {
+        return Some(["Untested release: it may not work".to_string(), "Please report how it goes on GitHub".to_string()]);
+    }
     match case_duplicates(folder) {
         0 => None,
         1 => Some(["Warning: 1 file is there twice".to_string(), "Patch not copied over the old one?".to_string()]),
@@ -1556,11 +1556,13 @@ pub fn snapshot(game: &Game, settings: &Settings) {
     let all = rows(game, settings, false);
     let start = all.iter().position(|row| *row == Row::Start).unwrap_or(0);
     TAKING_PICTURE.store(true, std::sync::atomic::Ordering::Relaxed);
-    draw(&sdl, game, settings, &game_status(game, settings), &None, start, false);
+    // With the warning a player would see about these files.
+    let warning = folder_warning(game, &settings.folder);
+    draw(&sdl, game, settings, &game_status(game, settings), &warning, start, false);
     save_picture(&sdl, name);
     let more = rows(game, settings, true);
     let bank = more.iter().position(|row| *row == Row::Bank).unwrap_or(0);
-    draw(&sdl, game, settings, &game_status(game, settings), &None, bank, true);
+    draw(&sdl, game, settings, &game_status(game, settings), &warning, bank, true);
     save_picture(&sdl, &format!("{name}-advanced"));
     if let Some(text) = problem_text(game, settings) {
         println!("launcher message: {text}");
@@ -1852,7 +1854,7 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
     let mut all = rows(game, &settings, advanced);
     let mut status = game_status(game, &settings);
     note(&status.0);
-    let mut warning = folder_warning(&settings.folder);
+    let mut warning = folder_warning(game, &settings.folder);
     // Why starting failed, with the row's line for it, until other files are picked.
     let mut failure: Option<(&str, String)> = None;
     // Start is ready to press, unless the folder or the disc needs choosing first.
@@ -1977,7 +1979,7 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
             failure = None;
             // A copy that only waits for its CD to be chosen has nothing to explain yet.
             show_problem = !status.1 && !(folder_status(game, &settings.folder).1 && settings.disc.is_empty());
-            warning = folder_warning(&settings.folder);
+            warning = folder_warning(game, &settings.folder);
             // The folder's row is on the first page.
             advanced = false;
             all = rows(game, &settings, advanced);

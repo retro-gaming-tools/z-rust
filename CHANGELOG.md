@@ -2,6 +2,13 @@
 
 Newest first. Each version has a tag `v<version>`, and `./changes.sh <old> <new>` shows the full diff between two of them.
 
+## 0.71-beta (2026-12-05)
+
+- **The French releases work,** both the Windows 95 disc (with the Expansion Kit) and the DOS disc, with French menus, texts and speech ([issue #4](https://github.com/retro-gaming-tools/z-rust/issues/4)).
+- **Other translations may work too:** a release whose program differs from a supported one only in its data is now accepted as untested. The launcher warns about it; please report how it plays, with `z-rust.log`.
+- The DOS release starts in the language of its disc's videos: German, English or French, and a Spanish or Italian disc would start in its language (not tried). The Windows 95 release's menus and dialogs follow the language of its disc.
+- When a program is refused, `z-rust.log` now says why.
+
 ## 0.7-beta (2026-12-05)
 
 - **Scratching and crackling in the sound is fixed,** above all in the DOS release: the port made about 1% less sound than the sound card played, which left tiny gaps all the time. It's been so since the first release.

@@ -213,5 +213,5 @@ pub fn parse(file: &[u8]) -> Option<Image> {
         .filter(|(_, object)| object.flags & OBJECT_32BIT == 0)
         .map(|(index, object)| (OBJECT_SELECTORS + (index as u16 + 1) * 8, object.base))
         .collect();
-    Some(Image { base, entry, is_dll: false, memory, sections, exports: Vec::new(), imports: Vec::new(), relocated, stack, selectors })
+    Some(Image { base, entry, is_dll: false, memory, sections, exports: Vec::new(), imports: Vec::new(), relocated, stack, selectors, resources: (0, 0) })
 }

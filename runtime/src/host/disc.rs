@@ -18,9 +18,29 @@ fn unpack_pac(folder: &Path) -> Result<(), String> {
     super::zpac::unpack_into(&data, folder)
 }
 
-/// `recomp_disc::unpack`, with Z.PAC unpacked.
+/// Whether a disc's list of files shows its videos where the game looks.
+fn has_videos(files: &[Entry]) -> bool {
+    files.iter().any(|entry| entry.path.to_ascii_uppercase().starts_with("CUTS/"))
+}
+
+/// A disc as Z reads it: by its short names, which the DOS program sees too.
+/// A Windows disc whose short names don't spell the video folder, as the
+/// French one's `CU~00001` for `Cuts`, is read by its long names, as Windows
+/// does.
+pub fn open_disc(image: &Path) -> Result<Disc, String> {
+    let mut disc = Disc::open(image)?;
+    if has_videos(&disc.files()) {
+        return Ok(disc);
+    }
+    if disc.use_long_names() && has_videos(&disc.files()) {
+        return Ok(disc);
+    }
+    Disc::open(image)
+}
+
+/// `recomp_disc::unpack`, with Z's choice of names and Z.PAC unpacked.
 pub fn unpack(image: &Path, target: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
-    unpack_with(image, target, progress, &mut unpack_pac)
+    unpack_disc(open_disc(image)?, target, progress, &mut unpack_pac)
 }
 
 /// `recomp_disc::copy_folder`, with Z.PAC unpacked.

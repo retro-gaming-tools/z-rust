@@ -22,6 +22,10 @@ pub struct Module {
     pub file: &'static str,
     pub base: u32,
     pub sha256: &'static str,
+    /// `pe::Image::fingerprint` of that file: its code, and the places in its
+    /// data that name places in the code.
+    pub code: &'static str,
+    pub pointers: &'static str,
     /// A program, which starts a program of its own with the DLLs after it.
     /// A port can carry several, such as a game's DOS and Windows versions,
     /// and starts the one the game folder holds.
@@ -29,6 +33,87 @@ pub struct Module {
     /// The version players know a program by, from `recompVersionNames`, such
     /// as `Windows 95 release`. The launcher names the version it finds with it.
     pub name: &'static str,
+}
+
+/// Other releases of a program, besides the one translated, that were tried and
+/// play: the file, the translated release's SHA-256 and the other's. Their code
+/// is the translated one's byte for byte.
+const TRIED: &[(&str, &str, &str)] = &[
+    // The French Windows 95 disc (Z with the Expansion Kit): 6 bytes of
+    // `.data` differ, none of them part of a code address.
+    ("Z/WINZ.EXE", "9d2f373083342e76603ad3ff155c7cd557d0d7ba5fb1b6e4b7923d7739ebb25e", "feab885dd04f5ee76a53d89e14f73847049e7bfa335cbdcb4e9ba26c233bf22e"),
+];
+
+/// Larger than any program of the game: nothing bigger is read as one.
+const LARGEST_PROGRAM: usize = 16 << 20;
+
+/// How a file stands to a module's translated code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fit {
+    /// The release translated, or another that was tried.
+    Supported,
+    /// Another release, such as a translation, whose code and every address of
+    /// it in its data are the translated one's: the code fits it, and its data
+    /// comes from the player's file. Nobody tried it.
+    Untested,
+    /// Not a file the code fits, and why, for the log.
+    Different(&'static str),
+}
+
+/// How the file with these contents and this SHA-256 stands to the module.
+fn fit(module: &Module, data: &[u8], found: &str) -> Fit {
+    if found == module.sha256 || TRIED.iter().any(|&(file, ours, other)| (file, ours, other) == (module.file, module.sha256, found)) {
+        return Fit::Supported;
+    }
+    let image = (data.len() <= LARGEST_PROGRAM).then(|| pe::Image::parse_any(data)).flatten();
+    let Some(mut image) = image else { return Fit::Different("not a program this can read") };
+    image.rebase(module.base);
+    let (code, pointers) = image.fingerprint();
+    if code != module.code {
+        Fit::Different("its code differs")
+    } else if pointers != module.pointers {
+        Fit::Different("its data names other places in the code")
+    } else {
+        Fit::Untested
+    }
+}
+
+/// A language Z comes in: the letter its files start with, the DOS program's
+/// switch, Windows' number for it, and its name.
+pub(crate) struct Language {
+    pub letter: char,
+    pub switch: &'static str,
+    pub windows: u32,
+    pub name: &'static str,
+}
+
+/// The five the DOS program knows, German first: its videos told the language
+/// apart before the others did.
+const LANGUAGES: [Language; 5] = [
+    Language { letter: 'G', switch: "/ger", windows: 0x407, name: "German" },
+    Language { letter: 'E', switch: "/eng", windows: 0x409, name: "English" },
+    Language { letter: 'F', switch: "/fre", windows: 0x40c, name: "French" },
+    Language { letter: 'S', switch: "/spa", windows: 0x40a, name: "Spanish" },
+    Language { letter: 'I', switch: "/ita", windows: 0x410, name: "Italian" },
+];
+
+fn english() -> &'static Language {
+    &LANGUAGES[1]
+}
+
+/// The language of a DOS disc, told by its logo video, such as `F_LOGO.JV`.
+pub(crate) fn dos_language(has: impl Fn(&str) -> bool) -> Option<&'static Language> {
+    LANGUAGES.iter().find(|language| has(&format!("CUTS/{}_LOGO.JV", language.letter)))
+}
+
+/// The language of a Windows disc, told as the program tells it (0x411fe0):
+/// by which `Z/SHEADF?.EXP` it holds, where English's letter is X.
+pub(crate) fn windows_language(has: impl Fn(&str) -> bool) -> Option<&'static Language> {
+    let held = |letter: char| has(&format!("Z/SHEADF{letter}.EXP"));
+    if held('X') {
+        return Some(english());
+    }
+    LANGUAGES.iter().filter(|language| language.letter != 'E').find(|language| held(language.letter))
 }
 
 /// The programs a port carries: each program's module, then its DLLs.
@@ -111,6 +196,8 @@ fn report_crashes(title: &'static str) {
 mod crash_tests;
 #[cfg(test)]
 mod disc_tests;
+#[cfg(test)]
+mod fit_tests;
 
 /// The game folder's name that every port knows: where earlier builds unpacked
 /// discs, and where a player may put the game's files by hand.
@@ -138,39 +225,54 @@ pub(crate) fn default_folder(game: &Game) -> String {
     found.unwrap_or(own)
 }
 
-/// Writes a checked file's hash to `recomp.log`, so a player's log says which
-/// version they have even when it isn't a supported one. Once per file and
-/// contents, since the launcher checks again whenever the folder changes.
-fn log_hash(module: &Module, place: &str, size: usize, found: &str) {
-    static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let key = format!("{} {place} {found}", module.file);
+/// Checks a file against a module, and writes its hash and the verdict to
+/// `recomp.log`, so a player's log says which version they have even when it
+/// isn't a supported one. Once per file and contents, since the launcher
+/// checks again whenever the folder changes.
+fn checked_file(module: &Module, place: &str, data: &[u8]) -> Fit {
+    static LOGGED: std::sync::Mutex<Vec<(String, Fit)>> = std::sync::Mutex::new(Vec::new());
+    let found: String = Sha256::digest(data).iter().map(|byte| format!("{byte:02x}")).collect();
+    let key = format!("{} {} {place} {found}", module.file, module.sha256);
     let mut logged = LOGGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !logged.contains(&key) {
-        let verdict = if found == module.sha256 { "supported" } else { "different version" };
-        crate::runlog::line(&format!("checked {} ({place}): {size} bytes, sha256 {found}, {verdict}", module.file));
-        logged.push(key);
+    if let Some(&(_, verdict)) = logged.iter().find(|(known, _)| *known == key) {
+        return verdict;
     }
+    let verdict = fit(module, data, &found);
+    let words = match verdict {
+        Fit::Supported => "supported".to_string(),
+        Fit::Untested => "an untested release with the supported one's code".to_string(),
+        Fit::Different(why) => format!("different version: {why}"),
+    };
+    crate::runlog::line(&format!("checked {} ({place}): {} bytes, sha256 {found}, {words}", module.file, data.len()));
+    logged.push((key, verdict));
+    verdict
 }
 
 /// Checks the files the code was recompiled from, before anything starts.
 pub(crate) fn check_files(game: &Game, folder: &str) -> Result<(), String> {
+    folder_fit(game, folder).map(|_| ())
+}
+
+/// `check_files`, telling whether the folder holds a release nobody tried.
+fn folder_fit(game: &Game, folder: &str) -> Result<bool, String> {
     let mut missing = Vec::new();
     let mut different = Vec::new();
+    let mut untested = false;
     for module in program_in(game, folder) {
         match find_file(folder, module.file) {
             None => missing.push(module.file),
             Some(path) => {
                 let file = std::fs::read(&path).unwrap_or_default();
-                let found: String = Sha256::digest(&file).iter().map(|byte| format!("{byte:02x}")).collect();
-                log_hash(module, &path.display().to_string(), file.len(), &found);
-                if found != module.sha256 {
-                    different.push(module.file);
+                match checked_file(module, &path.display().to_string(), &file) {
+                    Fit::Supported => {}
+                    Fit::Untested => untested = true,
+                    Fit::Different(_) => different.push(module.file),
                 }
             }
         }
     }
     if missing.is_empty() && different.is_empty() {
-        return Ok(());
+        return Ok(untested);
     }
     let absolute = std::fs::canonicalize(folder).map_or(folder.to_string(), |path| path.display().to_string());
     let mut text = format!("{} can't start, because of the files in this folder:\n{absolute}\n", game.title);
@@ -199,13 +301,23 @@ pub(crate) fn check_image(game: &Game, image: &std::path::Path) -> Result<(), St
 /// from `recompVersionNames`, when the port gives one.
 pub(crate) fn version_in(game: &Game, place: &str) -> Option<&'static str> {
     let path = std::path::Path::new(place);
-    let program = if host::disc::is_image(path) { image_program(game, path).ok()? } else { program_in(game, place) };
+    let program = if host::disc::is_image(path) { image_program(game, path).ok()?.0 } else { program_in(game, place) };
     Some(program[0].name).filter(|name| !name.is_empty())
 }
 
-/// The program on a disc image whose files all match, or why there's none.
-fn image_program(game: &Game, image: &std::path::Path) -> Result<&'static [Module], String> {
-    let mut disc = host::disc::Disc::open(image).map_err(|_| "Not a disc image this can read".to_string())?;
+/// Whether a folder or disc image passes its check with a release nobody tried.
+pub(crate) fn untested_in(game: &Game, place: &str) -> bool {
+    let path = std::path::Path::new(place);
+    match host::disc::is_image(path) {
+        true => image_program(game, path).is_ok_and(|(_, untested)| untested),
+        false => folder_fit(game, place) == Ok(true),
+    }
+}
+
+/// The program on a disc image whose files all fit, and whether it's a release
+/// nobody tried, or why there's none.
+fn image_program(game: &Game, image: &std::path::Path) -> Result<(&'static [Module], bool), String> {
+    let mut disc = host::disc::open_disc(image).map_err(|_| "Not a disc image this can read".to_string())?;
     let files = disc.files();
     // The count tells a disc of something else from an image that couldn't
     // be read: that one has no files at all.
@@ -213,6 +325,7 @@ fn image_program(game: &Game, image: &std::path::Path) -> Result<&'static [Modul
     // A DOS disc's program is inside Z.PAC.
     let mut pac: Option<Vec<u8>> = None;
     'programs: for program in programs(game) {
+        let mut untested = false;
         for module in program {
             let data = match files.iter().find(|entry| entry.path.eq_ignore_ascii_case(module.file)) {
                 Some(entry) => disc.read(entry).map_err(|_| "The disc image is damaged".to_string())?,
@@ -232,14 +345,16 @@ fn image_program(game: &Game, image: &std::path::Path) -> Result<&'static [Modul
                     }
                 }
             };
-            let found: String = Sha256::digest(&data).iter().map(|byte| format!("{byte:02x}")).collect();
-            log_hash(module, &image.display().to_string(), data.len(), &found);
-            if found != module.sha256 {
-                problem = "This disc is a different version".to_string();
-                continue 'programs;
+            match checked_file(module, &image.display().to_string(), &data) {
+                Fit::Supported => {}
+                Fit::Untested => untested = true,
+                Fit::Different(_) => {
+                    problem = "This disc is a different version".to_string();
+                    continue 'programs;
+                }
             }
         }
-        return Ok(program);
+        return Ok((program, untested));
     }
     Err(problem)
 }
@@ -256,7 +371,7 @@ pub(crate) fn unpack_target(game: &Game, image: &std::path::Path) -> std::path::
     let base = host::launcher::files_folder().unwrap_or_default();
     let first = programs(game)[0][0].file;
     let ending = match image_program(game, image) {
-        Ok(program) if program[0].file != first => {
+        Ok((program, _)) if program[0].file != first => {
             let name = program[0].file.rsplit('/').next().unwrap_or_default();
             format!("-{}", name.split('.').next().unwrap_or_default().to_lowercase())
         }
@@ -323,7 +438,7 @@ pub(crate) fn copy_read_only(game: &Game, folder: &str, progress: &mut dyn FnMut
 /// the game rewrites some disc files, such as Windows saves in `Z/`.
 pub(crate) fn holds_image_version(game: &Game, folder: &str, image: &std::path::Path) -> bool {
     check_files(game, folder).is_ok()
-        && image_program(game, image).is_ok_and(|program| program[0].file == program_in(game, folder)[0].file)
+        && image_program(game, image).is_ok_and(|(program, _)| program[0].file == program_in(game, folder)[0].file)
         && holds_disc_files(folder, image)
 }
 
@@ -399,7 +514,7 @@ pub(crate) fn disc_folder(game: &Game, place: &str, progress: &mut dyn FnMut(u64
 }
 
 fn holds_disc_files(folder: &str, image: &std::path::Path) -> bool {
-    let Ok(mut disc) = host::disc::Disc::open(image) else { return false };
+    let Ok(mut disc) = host::disc::open_disc(image) else { return false };
     disc.files().iter().all(|entry| find_file(folder, &entry.path).is_some())
 }
 
@@ -522,6 +637,12 @@ fn start(game: &'static Game, folder: String, disc: Option<std::path::PathBuf>, 
     cpu.host.mods_off = game.mods.iter().zip(mods).filter(|(_, on)| !on).map(|((file, ..), _)| *file).collect();
     let entry = images[0].1.entry;
     if !images[0].1.is_dos() {
+        let folder = cpu.host.folder.to_string_lossy().into_owned();
+        // Windows shows a program's menus and dialogs in its own language, which
+        // the player of a translated disc had set: the disc's.
+        let language = windows_language(|file| find_file(&folder, file).is_some()).unwrap_or_else(english);
+        cpu.host.language = language.windows;
+        crate::runlog::line(&format!("language: {}", language.name));
         crate::runlog::line(&format!("command: {command}"));
     }
     if images[0].1.is_dos() {
@@ -529,7 +650,9 @@ fn start(game: &'static Game, folder: String, disc: Option<std::path::PathBuf>, 
         // program as `Z.BAT` and friends named it.
         let program = format!("C:\\{}", images[0].0.to_uppercase());
         let disc_place = disc.as_ref().unwrap_or(&cpu.host.folder).to_string_lossy().into_owned();
-        let arguments = std::env::var("RECOMP_DOS_ARGUMENTS").unwrap_or_else(|_| dos_arguments(&disc_place));
+        // Test runs can set the arguments; the tool sets the variable empty
+        // when a port gives none.
+        let arguments = std::env::var("RECOMP_DOS_ARGUMENTS").ok().filter(|set| !set.is_empty()).unwrap_or_else(|| dos_arguments(&disc_place));
         cpu.host.dos.disc_folder = disc;
         crate::runlog::line(&format!("command: {program} {arguments}"));
         host::dos::start(&mut cpu, &images[0].1, &program, &arguments);
@@ -557,10 +680,11 @@ fn start(game: &'static Game, folder: String, disc: Option<std::path::PathBuf>, 
 
 /// The command line Z's `Z.BAT` would give the DOS program: the CD drive E:,
 /// and the language of the disc, told by its videos (the German disc's start
-/// with G_, the European disc's with E_).
+/// with G_, the European disc's with E_, the French one's with F_). The
+/// program asks for videos and other files by the language's letter.
 fn dos_arguments(folder: &str) -> String {
-    let language = if find_file(folder, "CUTS/G_LOGO.JV").is_some() { "/ger" } else { "/eng" };
-    format!("/CD:E {language}")
+    let language = dos_language(|file| find_file(folder, file).is_some()).unwrap_or_else(english);
+    format!("/CD:E {}", language.switch)
 }
 
 /// What the player chose, on the command line or in the launcher.

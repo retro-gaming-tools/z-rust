@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "z-rust"
-version = "0.7.0-beta"
+version = "0.71.0-beta"
 dependencies = [
  "recomp-runtime",
  "z-code-winz",

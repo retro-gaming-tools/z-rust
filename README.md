@@ -4,7 +4,7 @@ A native Windows and Linux version of Z, made by translating the game's original
 
 The coding was done by AI (Claude, by Anthropic). The testing was done by a human.
 
-**No game data is included.** You need Z by the Bitmap Brothers: the Windows 95 release (WINZ.EXE dated 1998-03-02) or the German or English DOS release (the Steam release isn't supported). The program reads the game's files from your copy when it starts, and checks every program file by SHA-256 before it runs.
+**No game data is included.** You need Z by the Bitmap Brothers: the English or French Windows 95 release, or the English, German or French DOS release (the Steam release isn't supported). The program reads the game's files from your copy when it starts, and checks every program file by SHA-256 before it runs.
 
 ## Enhancements
 
@@ -46,10 +46,14 @@ Z came as two programs: the Windows 95 release (`WINZ.EXE`) and the DOS release 
 | Release | System | Language | Program | SHA-256 of the program |
 |---|---|---|---|---|
 | Windows 95 disc | Windows 95 | English (menus also in German, French, Italian, Spanish) | `Z/WINZ.EXE` (1998-03-02, 2,016,256 bytes) | `9d2f373083342e76603ad3ff155c7cd557d0d7ba5fb1b6e4b7923d7739ebb25e` |
+| French Windows 95 disc, with the Expansion Kit | Windows 95 | French | `Z/WINZ.EXE` (2,016,256 bytes) | `feab885dd04f5ee76a53d89e14f73847049e7bfa335cbdcb4e9ba26c233bf22e` |
 | European DOS disc | DOS | English | `ZED.EXE` (inside `Z.PAC`, 2,316,209 bytes) | `5d61461181ae0c0b4b718c9f7dab61d027f623e4d5ce02b0b79047d80e36979b` |
 | German DOS disc, also the 1997 budget disc | DOS | German | `ZED.EXE` (inside `Z.PAC`, 2,316,209 bytes) | `5d61461181ae0c0b4b718c9f7dab61d027f623e4d5ce02b0b79047d80e36979b` |
+| French DOS disc | DOS | French | `ZED.EXE` (inside `Z.PAC`, 2,316,209 bytes) | `5d61461181ae0c0b4b718c9f7dab61d027f623e4d5ce02b0b79047d80e36979b` |
 
-Each comes as a disc image (`.iso`, `.bin`, `.img`, `.mdf`, `.cue`, `.ccd`), a real disc, or the disc's files. The two DOS discs carry the same program; the port starts it in German or English to match the disc.
+Each comes as a disc image (`.iso`, `.bin`, `.img`, `.mdf`, `.cue`, `.ccd`), a real disc, or the disc's files. The DOS discs carry the same program; the port starts it in German, English or French to match the disc, and would start a Spanish or Italian one in its language (not tried). The Windows 95 release chooses its language from the disc's files itself, and its menus and dialogs follow.
+
+**Other translations may work too.** The port also accepts a release whose program differs from a supported one only in its data: its code, and every place in its data that points into that code, must be the same. The launcher then shows a warning for such a release. Please [report how it plays](https://github.com/retro-gaming-tools/z-rust/issues), with `z-rust.log`.
 
 Not supported, as known so far:
 
@@ -66,11 +70,11 @@ Only the program is checked, not the disc image or the other game files, so any 
 
 The DOS release's `ZED.EXE` is packed inside `Z.PAC`, so it can't be checked this way: pick the disc or its folder in the launcher, which says whether it found a supported version. Either way, `z-rust.log`, beside the port's program, lists the value of each program the port checked, `ZED.EXE` inside `Z.PAC` too.
 
-**The Steam release doesn't work with this port**: its program is a different one. Other releases and languages aren't supported either: their programs differ, and the launcher says which version it found, or that it found none.
+**The Steam release doesn't work with this port**: its program is a different one. Nor does any other release whose program's code differs from those above. The launcher says which version it found, or that it found none, and `z-rust.log` says why a program was refused.
 
 ## Starting
 
-You don't install the game: its installers don't run on modern systems. In the launcher, pick your disc image or any file of the game in a folder, or drop it on the window. An image is unpacked once into a `z-rust-game` folder beside the program (`z-rust-game-zed` for the DOS release), and every later start finds it by itself; a `game` or `game-zed` folder that an earlier version made keeps being used, with its saves. A real CD or DVD in a drive works the same way: pick the mounted disc's folder or any file on it. A DOS copy you installed to a hard disk years ago works too, with its options, saves and high scores: pick its folder, and the launcher's CD row asks for its disc (an image, the mounted disc, or a folder of its files), which becomes the game's drive E:. The DOS release gets its CD drive and language switch (`/CD:E /ger` or `/CD:E /eng`) from the port, and needs no sound, video or mouse driver set-up: the port picks the best settings, with SVGA on.
+You don't install the game: its installers don't run on modern systems. In the launcher, pick your disc image or any file of the game in a folder, or drop it on the window. An image is unpacked once into a `z-rust-game` folder beside the program (`z-rust-game-zed` for the DOS release), and every later start finds it by itself; a `game` or `game-zed` folder that an earlier version made keeps being used, with its saves. A real CD or DVD in a drive works the same way: pick the mounted disc's folder or any file on it. A DOS copy you installed to a hard disk years ago works too, with its options, saves and high scores: pick its folder, and the launcher's CD row asks for its disc (an image, the mounted disc, or a folder of its files), which becomes the game's drive E:. The DOS release gets its CD drive and language switch (such as `/CD:E /ger`, `/CD:E /eng` or `/CD:E /fre`) from the port, and needs no sound, video or mouse driver set-up: the port picks the best settings, with SVGA on.
 
 ## What works
 

@@ -262,6 +262,10 @@ pub struct State {
     pub glide: Option<glide::Glide>,
     pub title: &'static str,
     pub command: &'static str,
+    /// The language Windows answers with, and whose menus and dialogs are
+    /// taken from the program: its low ten bits name the language, and the
+    /// rest the country. English (0x409) unless the disc is in another.
+    pub language: u32,
     pub icon: &'static [u8],
     /// CD music: a file prefix such as `music/Track`, to which `NN.ogg` is
     /// added, a guest address and the value it must hold for that prefix to be
@@ -350,6 +354,7 @@ impl State {
             glide: None,
             title: "",
             command: "",
+            language: user32::ENGLISH,
             icon: &[],
             music: &[],
             waited: 0.0,
