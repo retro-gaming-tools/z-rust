@@ -1,7 +1,7 @@
 //! Telling an installed DOS copy from one that holds its disc, and finding a
 //! disc chosen as a folder or by a file in it (no game data: empty files).
 
-use super::{disc_for, holds_disc};
+use super::{disc_for, disc_target, game_copy, holds_disc, own_folder_name};
 use std::path::{Path, PathBuf};
 
 fn folder(name: &str) -> PathBuf {
@@ -37,6 +37,37 @@ static GAME: super::Game = super::Game {
 
 fn game() -> &'static super::Game {
     &GAME
+}
+
+#[test]
+fn a_disc_goes_into_a_folder_named_after_the_program() {
+    let beside = folder("own");
+    let own = own_folder_name();
+    assert_eq!(own, format!("{}-game", crate::host::launcher::program_name()));
+    // Another port's `game` doesn't matter.
+    std::fs::create_dir_all(beside.join("game")).unwrap();
+    assert_eq!(disc_target(&beside, "", |_| false), beside.join(&own));
+    assert_eq!(disc_target(&beside, "-zed", |_| false), beside.join(format!("{own}-zed")));
+    // The port's folder holds another disc: the next one.
+    std::fs::create_dir_all(beside.join(format!("{own}-zed"))).unwrap();
+    assert_eq!(disc_target(&beside, "-zed", |_| false), beside.join(format!("{own}-zed-2")));
+}
+
+#[test]
+fn a_folder_holding_the_disc_stays_in_use() {
+    let beside = folder("kept");
+    let own = own_folder_name();
+    // One an earlier build made, with its saves.
+    let earlier = beside.join("game-zed-2");
+    std::fs::create_dir_all(&earlier).unwrap();
+    assert_eq!(disc_target(&beside, "-zed", |folder| folder == earlier), earlier);
+    // The port's own folder comes first when both hold it.
+    let mine = beside.join(format!("{own}-zed"));
+    std::fs::create_dir_all(&mine).unwrap();
+    assert_eq!(disc_target(&beside, "-zed", |_| true), mine);
+    // A copy of a read-only folder, the same way.
+    assert_eq!(game_copy(&beside, |_| false), (beside.join(&own), false));
+    assert_eq!(game_copy(&beside, |folder| folder == beside.join("game")), (beside.join("game"), true));
 }
 
 #[test]

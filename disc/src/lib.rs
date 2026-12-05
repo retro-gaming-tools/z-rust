@@ -314,6 +314,16 @@ fn extent(record: &[u8]) -> (u64, u64) {
     (number(2) + record[1] as u64, number(10))
 }
 
+/// The folder a copy is made in, beside `target`: its name with `.what` added.
+/// Not `with_extension`, which would cut a name at its last dot, so that two
+/// targets could share one such folder.
+fn half_done(target: &Path, what: &str) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(what);
+    target.with_file_name(name)
+}
+
 /// What a game adds to a copy before it's taken as whole, run on the half-done
 /// folder: Z unpacks its `Z.PAC` there.
 pub type Finish<'a> = &'a mut dyn FnMut(&Path) -> Result<(), String>;
@@ -331,7 +341,7 @@ pub fn unpack_with(image: &Path, target: &Path, progress: &mut dyn FnMut(u64, u6
     let mut disc = Disc::open(image)?;
     let files = disc.files();
     let total: u64 = files.iter().map(|entry| entry.size).sum();
-    let partial = target.with_extension("unpacking");
+    let partial = half_done(target, "unpacking");
     let failed = |error: std::io::Error| format!("The disc couldn't be unpacked into {}: {error}", target.display());
     let _ = std::fs::remove_dir_all(&partial);
     let mut written = 0;
@@ -373,7 +383,7 @@ pub fn copy_folder_with(source: &Path, target: &Path, progress: &mut dyn FnMut(u
     let mut files = Vec::new();
     list(source, 0, &mut files).map_err(|error| format!("{} can't be read: {error}", source.display()))?;
     let total: u64 = files.iter().map(|(_, size)| size).sum();
-    let partial = target.with_extension("copying");
+    let partial = half_done(target, "copying");
     let failed = |error: std::io::Error| format!("The game couldn't be copied into {}: {error}", target.display());
     let _ = std::fs::remove_dir_all(&partial);
     let mut written = 0;
@@ -522,6 +532,15 @@ mod tests {
         assert!(!dir.join("game.copying").exists());
         assert!(!is_image(&source));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_half_done_copy_keeps_the_whole_name() {
+        let beside = Path::new("games");
+        assert_eq!(half_done(&beside.join("z-rust-game"), "unpacking"), beside.join("z-rust-game.unpacking"));
+        // A renamed program can have dots: two such targets don't share a folder.
+        assert_eq!(half_done(&beside.join("port.a-game"), "copying"), beside.join("port.a-game.copying"));
+        assert_ne!(half_done(&beside.join("port.a-game"), "copying"), half_done(&beside.join("port.b-game"), "copying"));
     }
 
     #[test]

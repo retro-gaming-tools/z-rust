@@ -5781,7 +5781,7 @@ fn r_010138b3(cpu: &mut Cpu, start: u32) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_010139f8(cpu: &mut Cpu) {
+pub fn o_010139f8(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x10139f8); }
  let mut pc: u32 = 0x10139f8;
  loop { match pc {

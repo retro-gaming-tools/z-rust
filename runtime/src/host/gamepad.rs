@@ -62,6 +62,13 @@ impl Default for Pad {
     }
 }
 
+impl Pad {
+    /// The mouse buttons the controller holds down, as Windows' MK_ flags.
+    pub fn held_buttons(&self) -> u32 {
+        self.held
+    }
+}
+
 /// Past the dead zone, a squared curve gives fine control near the centre.
 fn curve(value: f32) -> f32 {
     let beyond = ((value.abs() - DEAD_ZONE) / (1.0 - DEAD_ZONE)).clamp(0.0, 1.0);
@@ -106,11 +113,11 @@ pub fn advance(cpu: &mut Cpu) {
     if whole == [0, 0] {
         return;
     }
-    let held = pad.held;
     let (x, y) = cpu.host.pointer;
     let x = (x as i32 + whole[0]).clamp(0, SCREEN_RIGHT) as u32;
     let y = (y as i32 + whole[1]).clamp(0, SCREEN_BOTTOM) as u32;
     cpu.host.pointer = (x, y);
+    let held = video::held_keys(cpu);
     cpu.host.post((WM_MOUSEMOVE, held, x | (y << 16)));
 }
 
@@ -140,7 +147,7 @@ pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
     if let Some((message, flag)) = click {
         let pad = &mut cpu.host.pad;
         pad.held = if down { pad.held | flag } else { pad.held & !flag };
-        let held = pad.held;
+        let held = video::held_keys(cpu);
         cpu.host.post((message, held, position));
         return;
     }

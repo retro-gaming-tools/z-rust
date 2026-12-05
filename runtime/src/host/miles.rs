@@ -15,6 +15,11 @@
 //! called from the mixer at the point where they fall, as Miles' interrupt
 //! handler did, so a callback that loads the next buffer or picks a branch
 //! takes effect at once.
+//!
+//! A sound card keeps its channels' settings from one piece to the next, and Z
+//! counts on it: before each piece it plays a file of settings alone. Each
+//! sequence here has a synthesizer of its own, so the effect sends of every
+//! channel are kept and given to the piece that starts (`CardSettings`).
 
 use crate::cpu::Cpu;
 use rustysynth::Synthesizer;
@@ -38,9 +43,6 @@ const MDI_DRIVER: u32 = 0x4d44_0002;
 /// Handles are small numbers above these, so a stray one is easy to spot.
 const SAMPLE_BASE: u32 = 0x5300_0000;
 const SEQUENCE_BASE: u32 = 0x5100_0000;
-/// The driver type `AIL_MDI_driver_type` reports: General MIDI, the kind of
-/// card the built-in bank sounds like.
-const GENERAL_MIDI: u32 = 3;
 
 #[derive(Clone, Copy)]
 struct Sample {
@@ -119,10 +121,39 @@ struct Sequence {
     trigger: u32,
 }
 
+/// The channel settings carried from sequence to sequence: reverb and chorus
+/// send. Z's other settings are the synthesizer's own defaults, or every piece
+/// sets them itself.
+const KEPT: [u8; 2] = [91, 93];
+
+/// What the card holds of `KEPT` for each channel, once any sequence has set it.
+#[derive(Clone, Copy, Default)]
+struct CardSettings([[Option<u8>; KEPT.len()]; 16]);
+
+impl CardSettings {
+    fn note(&mut self, channel: u8, controller: u8, value: u8) {
+        if let Some(index) = KEPT.iter().position(|&kept| kept == controller) {
+            self.0[(channel & 0xf) as usize][index] = Some(value);
+        }
+    }
+
+    /// Sets a synthesizer's channels as the card's are.
+    fn give(&self, synth: &mut Synthesizer) {
+        for (channel, values) in self.0.iter().enumerate() {
+            for (&controller, value) in KEPT.iter().zip(values) {
+                if let Some(value) = value {
+                    synth.process_midi_message(channel as i32, 0xb0, controller as i32, *value as i32);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Miles {
     samples: Vec<Option<Sample>>,
     sequences: Vec<Option<Sequence>>,
+    card: CardSettings,
     digital_volume: u32,
     music_volume: u32,
     volumes_set: bool,
@@ -310,10 +341,6 @@ pub fn install_mdi_ini(cpu: &mut Cpu) {
     cpu.w32(out, MDI_DRIVER);
     miles(cpu);
     finish(cpu, 0);
-}
-
-pub fn mdi_driver_type(cpu: &mut Cpu) {
-    finish(cpu, GENERAL_MIDI);
 }
 
 pub fn set_digital_master_volume(cpu: &mut Cpu) {
@@ -542,17 +569,24 @@ fn silence(sequence: &mut Sequence) {
     }
 }
 
+/// Starts a sequence from its beginning, on channels set as the card's are.
+fn start(sequence: &mut Sequence, card: &CardSettings) {
+    silence(sequence);
+    sequence.next = 0;
+    sequence.waiting = sequence.events.first().map_or(0.0, |event| event.wait as f64);
+    sequence.loops.clear();
+    sequence.status = SEQ_PLAYING;
+    if let Some(synth) = sequence.synth.as_mut() {
+        synth.reset();
+        card.give(synth);
+    }
+}
+
 pub fn start_sequence(cpu: &mut Cpu) {
     let handle = arg(cpu, 0);
+    let card = miles(cpu).card;
     if let Some(sequence) = sequence_mut(cpu, handle) {
-        silence(sequence);
-        sequence.next = 0;
-        sequence.waiting = sequence.events.first().map_or(0.0, |event| event.wait as f64);
-        sequence.loops.clear();
-        sequence.status = SEQ_PLAYING;
-        if let Some(synth) = sequence.synth.as_mut() {
-            synth.reset();
-        }
+        start(sequence, &card);
     }
     finish(cpu, 0);
 }
@@ -711,7 +745,7 @@ fn mix_sample(cpu: &Cpu, sample: &mut Sample, master: u32, mix: &mut [f32], peak
 }
 
 /// Plays one event of a sequence. Returns a trigger to report: channel and value.
-fn play(sequence: &mut Sequence) -> Option<(u32, u32)> {
+fn play(sequence: &mut Sequence, card: &mut CardSettings) -> Option<(u32, u32)> {
     let index = sequence.next;
     let Some(&event) = sequence.events.get(index) else {
         sequence.status = SEQ_DONE;
@@ -753,8 +787,13 @@ fn play(sequence: &mut Sequence) -> Option<(u32, u32)> {
                     119 => return Some((channel as u32, second as u32)),
                     _ => {}
                 }
-            } else if let Some(synth) = sequence.synth.as_mut() {
-                synth.process_midi_message(channel as i32, (status & 0xf0) as i32, first as i32, second as i32);
+            } else {
+                if status & 0xf0 == 0xb0 {
+                    card.note(channel, first, second);
+                }
+                if let Some(synth) = sequence.synth.as_mut() {
+                    synth.process_midi_message(channel as i32, (status & 0xf0) as i32, first as i32, second as i32);
+                }
             }
         }
     }
@@ -763,7 +802,7 @@ fn play(sequence: &mut Sequence) -> Option<(u32, u32)> {
 
 /// Renders a sequence's synthesizer for `frames`, playing the events that
 /// fall in them. Stops early at a trigger, returning the frames done and it.
-fn render_sequence(sequence: &mut Sequence, left: &mut [f32], right: &mut [f32]) -> (usize, Option<(u32, u32)>) {
+fn render_sequence(sequence: &mut Sequence, card: &mut CardSettings, left: &mut [f32], right: &mut [f32]) -> (usize, Option<(u32, u32)>) {
     let frames = left.len();
     let per_tick = RATE / TICKS_PER_SECOND;
     let mut done = 0;
@@ -800,7 +839,7 @@ fn render_sequence(sequence: &mut Sequence, left: &mut [f32], right: &mut [f32])
                 for note in &mut sequence.notes {
                     note.0 -= passed;
                 }
-                if let Some(trigger) = play(sequence) {
+                if let Some(trigger) = play(sequence, card) {
                     return (done, Some(trigger));
                 }
                 continue;
@@ -813,7 +852,7 @@ fn render_sequence(sequence: &mut Sequence, left: &mut [f32], right: &mut [f32])
             }
         }
         if let Some(synth) = sequence.synth.as_mut() {
-            synth.render(&mut left[done..done + run], &mut right[done..done + run]);
+            super::midi::render(synth, &mut left[done..done + run], &mut right[done..done + run]);
         }
         done += run;
     }
@@ -863,7 +902,8 @@ pub fn mix(cpu: &mut Cpu, mix: &mut [f32]) -> (f32, f32) {
                 cpu.host.audio.miles.sequences[index] = Some(sequence);
                 break;
             }
-            let (frames_done, trigger) = render_sequence(&mut sequence, &mut left[done..], &mut right[done..]);
+            let card = &mut cpu.host.audio.miles.card;
+            let (frames_done, trigger) = render_sequence(&mut sequence, card, &mut left[done..], &mut right[done..]);
             let master = cpu.host.audio.miles.music_volume as f32 / 127.0;
             for frame in done..done + frames_done {
                 if let Some((target, step)) = sequence.fade {
@@ -978,7 +1018,7 @@ mod tests {
             Event { wait: 0, offset: 8, kind: Kind::End },
         ]);
         for _ in 0..10 {
-            play(&mut playing);
+            play(&mut playing, &mut CardSettings::default());
         }
         assert_eq!(playing.status, SEQ_PLAYING);
         assert!(playing.next <= 2);
@@ -987,17 +1027,51 @@ mod tests {
     #[test]
     fn a_trigger_is_reported_with_its_channel_and_value() {
         let mut playing = sequence(vec![Event { wait: 0, offset: 0, kind: Kind::Message(0xb3, 119, 9) }, Event { wait: 0, offset: 3, kind: Kind::End }]);
-        assert_eq!(play(&mut playing), Some((3, 9)));
+        assert_eq!(play(&mut playing, &mut CardSettings::default()), Some((3, 9)));
+    }
+
+    /// A note on channel 2 and its tail, on a sequence started on this card.
+    fn note_on_a_started_sequence(card: &mut CardSettings) -> Vec<f32> {
+        let mut piece = sequence(vec![
+            Event { wait: 0, offset: 0, kind: Kind::Note(1, 60, 100, 12) },
+            Event { wait: 120, offset: 4, kind: Kind::End },
+        ]);
+        piece.synth = crate::host::midi::synthesizer();
+        start(&mut piece, card);
+        let (mut left, mut right) = (vec![0.0; 22_050], vec![0.0; 22_050]);
+        render_sequence(&mut piece, card, &mut left, &mut right);
+        left
+    }
+
+    #[test]
+    fn the_settings_of_one_sequence_hold_for_the_next() {
+        let controller = |number, value| Kind::Message(0xb1, number, value);
+        let mut card = CardSettings::default();
+        let untouched = note_on_a_started_sequence(&mut card);
+        let mut setup = sequence(vec![
+            Event { wait: 0, offset: 0, kind: controller(91, 127) },
+            Event { wait: 0, offset: 3, kind: controller(7, 0) },
+            Event { wait: 0, offset: 6, kind: Kind::End },
+        ]);
+        for _ in 0..3 {
+            play(&mut setup, &mut card);
+        }
+        assert_eq!(card.0[1], [Some(127), None]);
+        let after = note_on_a_started_sequence(&mut card);
+        // More reverb is heard, and the volume of the setup isn't carried over.
+        assert_ne!(untouched, after);
+        assert!(after.iter().any(|&sample| sample.abs() > 0.001));
     }
 
     #[test]
     fn music_at_120_ticks_a_second_ends_on_time() {
         let mut playing = sequence(vec![Event { wait: 120, offset: 0, kind: Kind::End }]);
         let (mut left, mut right) = (vec![0.0; 44_000], vec![0.0; 44_000]);
-        render_sequence(&mut playing, &mut left, &mut right);
+        let mut card = CardSettings::default();
+        render_sequence(&mut playing, &mut card, &mut left, &mut right);
         assert_eq!(playing.status, SEQ_PLAYING);
         let (mut left, mut right) = (vec![0.0; 200], vec![0.0; 200]);
-        render_sequence(&mut playing, &mut left, &mut right);
+        render_sequence(&mut playing, &mut card, &mut left, &mut right);
         assert_eq!(playing.status, SEQ_DONE);
     }
 }

@@ -23,6 +23,11 @@ const WM_LBUTTONDOWN: u32 = 0x201;
 const WM_LBUTTONUP: u32 = 0x202;
 const WM_RBUTTONDOWN: u32 = 0x204;
 const WM_RBUTTONUP: u32 = 0x205;
+const WM_MBUTTONDOWN: u32 = 0x207;
+const WM_MBUTTONUP: u32 = 0x208;
+/// The mouse Z knows: it uses the middle button only when the device reports
+/// exactly three.
+const MOUSE_BUTTONS: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Device {
@@ -162,16 +167,17 @@ impl Input {
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP => self.set(FIRST_BUTTON, message == WM_LBUTTONDOWN),
             WM_RBUTTONDOWN | WM_RBUTTONUP => self.set(FIRST_BUTTON + 1, message == WM_RBUTTONDOWN),
+            WM_MBUTTONDOWN | WM_MBUTTONUP => self.set(FIRST_BUTTON + 2, message == WM_MBUTTONDOWN),
             _ => {}
         }
     }
 
-    /// The mouse buttons for a DOS program's driver: bit 0 left, bit 1 right.
-    /// A click counts as down once, as for a DirectInput read.
+    /// The mouse buttons for a DOS program's driver: bit 0 left, bit 1 right,
+    /// bit 2 middle. A click counts as down once, as for a DirectInput read.
     pub fn mouse_buttons(&mut self) -> u32 {
         self.settle();
         let held = |index: usize| (self.held[FIRST_BUTTON + index] != 0) as u32;
-        let buttons = held(0) | held(1) << 1;
+        let buttons = held(0) | held(1) << 1 | held(2) << 2;
         self.read(FIRST_BUTTON..KEYS + BUTTONS);
         buttons
     }
@@ -225,7 +231,7 @@ fn capabilities(cpu: &mut Cpu) -> u32 {
     cpu.w32(at + 4, ATTACHED);
     cpu.w32(at + 8, if mouse { TYPE_MOUSE } else { TYPE_KEYBOARD });
     cpu.w32(at + 12, if mouse { 2 } else { 0 });
-    cpu.w32(at + 16, if mouse { 2 } else { KEYS as u32 });
+    cpu.w32(at + 16, if mouse { MOUSE_BUTTONS } else { KEYS as u32 });
     DI_OK
 }
 
@@ -296,5 +302,20 @@ pub fn find(name: &str) -> Option<GuestFn> {
             cpu.w32(out, at);
             DI_OK
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_middle_button_reaches_both_programs() {
+        let mut input = Input::default();
+        input.note(WM_MBUTTONDOWN, 0x10);
+        assert_eq!(input.held[FIRST_BUTTON..], [0, 0, PRESSED, 0]);
+        assert_eq!(input.mouse_buttons(), 4);
+        input.note(WM_MBUTTONUP, 0);
+        assert_eq!(input.mouse_buttons(), 0);
     }
 }

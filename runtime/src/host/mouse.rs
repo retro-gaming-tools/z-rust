@@ -82,11 +82,12 @@ pub fn call(cpu: &mut Cpu) -> bool {
     let ax = cpu.eax & 0xffff;
     let (cx, dx) = ((cpu.ecx & 0xffff) as u16 as i16 as i32, (cpu.edx & 0xffff) as u16 as i16 as i32);
     match ax {
-        // Reset: a driver is there, with two buttons. Ranges go back to the screen.
+        // Reset: a driver is there, with three buttons (Z uses the middle one
+        // only when told so). Ranges go back to the screen.
         0x0000 | 0x0021 => {
             cpu.host.mouse = Mouse::default();
             set16(&mut cpu.eax, 0xffff);
-            set16(&mut cpu.ebx, 2);
+            set16(&mut cpu.ebx, 3);
         }
         // Show and hide the driver's cursor. Games draw their own.
         0x0001 | 0x0002 => {}
@@ -95,7 +96,7 @@ pub fn call(cpu: &mut Cpu) -> bool {
         // Speed-ups, sensitivity and the display page: the real pointer
         // already moves as the player set it up.
         0x0013 | 0x001a | 0x001d => {}
-        // The position and the buttons: bit 0 left, bit 1 right.
+        // The position and the buttons: bit 0 left, bit 1 right, bit 2 middle.
         0x0003 => {
             let buttons = cpu.host.input.mouse_buttons();
             let (x, y) = position(cpu, cpu.host.pointer);
@@ -154,16 +155,16 @@ pub fn call(cpu: &mut Cpu) -> bool {
 }
 
 /// Events for the handler: the pointer moved, then a press and a release
-/// for each of the left and the right button.
+/// for each of the left, the right and the middle button.
 const MOVED: u16 = 1;
-const PRESSED: [u16; 2] = [2, 8];
-const RELEASED: [u16; 2] = [4, 16];
+const PRESSED: [u16; 3] = [2, 8, 0x20];
+const RELEASED: [u16; 3] = [4, 16, 0x40];
 
 /// What changed since the handler was last told, as its event bits.
 fn events(before: Option<((u32, u32), u32)>, pointer: (u32, u32), buttons: u32) -> u16 {
     let Some((was, held)) = before else { return MOVED };
     let mut events = if was != pointer { MOVED } else { 0 };
-    for button in 0..2 {
+    for button in 0..PRESSED.len() {
         let (then, now) = (held >> button & 1, buttons >> button & 1);
         if now > then {
             events |= PRESSED[button];
@@ -237,5 +238,7 @@ mod tests {
         assert_eq!(events(Some(((1, 1), 0)), (1, 1), 0), 0);
         assert_eq!(events(Some(((1, 1), 0)), (2, 1), 1), MOVED | PRESSED[0]);
         assert_eq!(events(Some(((1, 1), 3)), (1, 1), 1), RELEASED[1]);
+        assert_eq!(events(Some(((1, 1), 0)), (1, 1), 4), PRESSED[2]);
+        assert_eq!(events(Some(((1, 1), 4)), (1, 1), 0), RELEASED[2]);
     }
 }

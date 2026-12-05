@@ -1,3 +1,14 @@
+## Enhancements
+
+- **Native on Windows and Linux** (AppImage), for both the Windows 95 and the DOS release: no DOSBox, Wine or compatibility settings.
+- **Controller support**: play both releases with a gamepad as the mouse ([controls](#controller)).
+- **No installation or set-up**: pick a disc image, a real CD or a folder. The DOS release needs no sound, video or mouse driver set-up, and starts with SVGA on.
+- **Fullscreen or window**, switched with F11 at any time, with the Windows release's videos filling the screen.
+- **Music without a MIDI device**: the port plays it on a built-in sound bank, or on a SoundFont (`.sf2`) of yours. The DOS release plays the arrangement written for General MIDI.
+- **Your old game comes along**: saves made with the original load, and an installed DOS copy keeps its options, saves and high scores.
+- **A launcher** in the look of the game's menus, which finds and checks your game files.
+- **VSync on or off**, switched with F7 while you play.
+
 ## The launcher
 
 ![The launcher](release/launcher.png)
@@ -8,13 +19,17 @@ The launcher opens before the game. Your choices are saved in `z-rust.settings.i
 - **Choose a disc image or game file**: pick a disc image (`.iso`, `.bin`, `.img`, `.mdf`, `.cue`, `.ccd`) or any file of the game.
 - **Display**: *Window* or *Fullscreen*.
 - **Skip launcher next time**: *On* starts the game straight away from then on. `--launcher` on the command line, or Shift held while the port starts, brings the launcher back.
-- **Hotkeys...**: change the port's own keys (fullscreen, frame counter): choose a row, press the new key; Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back F11 and F10.
-- **Advanced settings... > Files kept** (Linux only): *Beside program* (the default: `z-rust.settings.ini`, `z-rust.log` and unpacked discs beside the `.AppImage`) or *Home (XDG)* (`~/.config/z-rust` for the settings, `~/.local/share/z-rust` for the log and unpacked discs, for AppImage managers that keep all AppImages in one folder). `--xdg` on the command line does the same.
-- **Start game** and **Quit**.
+- **Hotkeys...**: change the port's own keys (fullscreen, frame counter, VSync): choose a row, press the new key or controller button (B cancels); Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back F11, F10 and F7.
+- **Advanced settings... > Music bank**: the sound bank the MIDI music plays on, in both releases: *Built in* (GeneralUser GS) or a SoundFont 2 file of yours. Enter or a click picks an `.sf2` file; Delete, Backspace or X on a controller goes back to the built-in bank. A file that can't be used is refused with the reason. If the chosen file is gone or no longer loads, the game starts with the built-in bank, and `z-rust.log` says why. `--soundfont=PATH` on the command line picks a bank too, also with `--play`, which doesn't read the saved settings.
+  - **Where to get a SoundFont:** any General MIDI `.sf2` file works. Two free ones were tried with the DOS release: **FluidR3 GM**, which played louder than the built-in bank, and **MuseScore_General**, which played about as loud.
+    - FluidR3 GM is packaged by Linux distributions. Arch: `sudo pacman -S soundfont-fluid`, file `/usr/share/soundfonts/FluidR3_GM.sf2`. Debian and Ubuntu: `sudo apt install fluid-soundfont-gm`, file `/usr/share/sounds/sf2/FluidR3_GM.sf2`. Fedora has a package `fluid-soundfont-gm` too.
+    - MuseScore_General, for Windows or any system: [MuseScore_General.sf2](https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf2) (about 210 MB, MIT license), linked from the [MuseScore handbook](https://musescore.org/en/handbook/soundfonts-and-sfz-files). Take the `.sf2`, not the `.sf3`.
+- **Advanced settings... > Files kept** (Linux only): *Beside program* (the default: `z-rust.settings.ini`, `z-rust.log` and unpacked discs beside the `.AppImage`) or *Home (XDG)* (`~/.config/z-rust` for the settings, `~/.local/share/z-rust` for the log and unpacked discs, for AppImage managers that keep all AppImages in one folder). `--xdg` on the command line does the same. A change counts at once and saves the settings; files already there aren't moved, and the running program's log stays where it was opened.
+- **Start game** and **Quit**. When something is wrong with the game files, or an installed copy's CD can't be used, or unpacking or copying a disc fails, the whole message is shown on a page of its own (Up and Down or the wheel scroll a long one); *Start game* shows it again. *Copy to clipboard* on that page (or C, or X on a controller) copies the message with the version number, to paste into a report; on Linux, paste it before closing the launcher unless your desktop keeps a clipboard history.
 
 The launcher works with the mouse, the keyboard (arrow keys to choose and change, Enter to confirm, Escape to quit) and a controller (d-pad to choose and change, A to confirm, Start to start the game, B to quit).
 
-In the game, **F11** switches between fullscreen and a window, and **F10** shows or hides a frame counter. The port starts in fullscreen unless the launcher's Display row says Window. **The hotkeys belong to the port**: the game never sees them, so they can't be used for anything in the game. Move or turn them off with the launcher's *Hotkeys...* row if you need those keys.
+In the game, **F11** switches between fullscreen and a window, and **F10** shows or hides a frame counter. The port starts in fullscreen unless the launcher's Display row says Window. **F7** turns VSync off and on, with a short note saying which: on (the default) shows each picture at the screen's refresh, so none is torn; off shows it at once, for a little less input delay, and it can tear. The choice is kept for the next start, and `--vsync=off` or `--vsync=on` on the command line sets it too. **The hotkeys belong to the port**: the game never sees them, so they can't be used for anything in the game. Move or turn them off with the launcher's *Hotkeys...* row if you need those keys.
 
 ## Supported versions
 
@@ -47,19 +62,40 @@ The DOS release's `ZED.EXE` is packed inside `Z.PAC`, so it can't be checked thi
 
 ## Starting
 
-You don't install the game: its installers don't run on modern systems. In the launcher, pick your disc image or any file of the game in a folder, or drop it on the window. An image is unpacked once into a `game` folder beside the program (`game-zed` for the DOS release), and every later start finds it by itself. A real CD or DVD in a drive works the same way: pick the mounted disc's folder or any file on it. A DOS copy you installed to a hard disk years ago works too, with its options, saves and high scores: pick its folder, and the launcher's CD row asks for its disc (an image, the mounted disc, or a folder of its files), which becomes the game's drive E:. The DOS release gets its CD drive and language switch (`/CD:E /ger` or `/CD:E /eng`) from the port, and needs no sound, video or mouse driver set-up: the port picks the best settings, with SVGA on.
+You don't install the game: its installers don't run on modern systems. In the launcher, pick your disc image or any file of the game in a folder, or drop it on the window. An image is unpacked once into a `z-rust-game` folder beside the program (`z-rust-game-zed` for the DOS release), and every later start finds it by itself; a `game` or `game-zed` folder that an earlier version made keeps being used, with its saves. A real CD or DVD in a drive works the same way: pick the mounted disc's folder or any file on it. A DOS copy you installed to a hard disk years ago works too, with its options, saves and high scores: pick its folder, and the launcher's CD row asks for its disc (an image, the mounted disc, or a folder of its files), which becomes the game's drive E:. The DOS release gets its CD drive and language switch (`/CD:E /ger` or `/CD:E /eng`) from the port, and needs no sound, video or mouse driver set-up: the port picks the best settings, with SVGA on.
 
 ## What works
 
 - Both releases: the intro and logo videos, the menus, cutscenes, missions, saving and loading, sound effects and MIDI music.
 - Windows: the game's menu bar and dialogs, drawn by the port in the Windows 95 style, and videos filling the screen.
 - DOS: SVGA (640x400) and VGA missions, edge scrolling on every side, and scrolling by dragging with the right button.
+- The mouse's left, right and middle buttons, in both releases. The middle button does what the Space key does.
 - The game runs at its own speed: the Windows release's missions run at 18 frames a second, as the original did.
 - Saves made with the original.
 
+### Controller
+
+The controller works as the mouse, in both releases:
+
+| Control | Does |
+|---|---|
+| Left stick | Moves the pointer |
+| Right stick | Moves the pointer slowly, for small targets |
+| A or RT | Left click |
+| B or LT | Right click (in DOS, hold and move to scroll) |
+| Start | Escape |
+| D-pad | Arrow keys |
+| Back | The menu with **Quit** (Windows release) |
+| RB | Frame counter on and off |
+
+VSync (**F7** on the keyboard) has no button of its own; give it one with the launcher's *Hotkeys...* row.
+
 ## Known limits
 
-- Music plays on the built-in GeneralUser GS bank, so it sounds like General MIDI, not a Roland MT-32.
+- The controller has no buttons of its own for the game's keyboard commands; those stay on the keyboard.
+
+- Music is General MIDI, on the built-in GeneralUser GS bank or yours, not a Roland MT-32. The DOS release's other arrangements, which its `SETSOUND` chose for a Roland MT-32, Sound Blaster FM, Gravis UltraSound and other cards, can't be chosen.
+- A bank of your own has to be a SoundFont 2 (`.sf2`) of up to 1 GB, and all of it is held in memory. DLS files, such as Windows' `gm.dls`, and compressed SF3 files can't be read: convert them to `.sf2` first. 24-bit samples play at 16 bits. The loudness was set for the built-in bank, so another may be louder or quieter against the sound effects.
 - No multiplayer.
 - The game is shown at its original resolution (640x480, or 640x400 and 320x200 in DOS), scaled to the window. Larger views of the battlefield are planned.
 - In the Windows release, Alt (or the controller's Back button) opens a menu with **Quit**, for fullscreen, where there's no window to close.

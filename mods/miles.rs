@@ -10,11 +10,31 @@
 //!
 //! Addresses: each function was found by the debug text it prints (such as
 //! "AIL_start_sample(0x%X)"). The linked address + 0xFF0000 is the name.
-//! The game picks its music by `AIL_MDI_driver_type`: General MIDI is type 3,
-//! which it reads as the `F*.XMI` files.
+//!
+//! The disc holds eight arrangements of the music, `A*.XMI` to `H*.XMI`, one
+//! per kind of card, and the game picks the letter from the driver `SETSOUND`
+//! installed. There's no driver here, so that routine is replaced too.
 
 use recomp_runtime::host::miles;
-use recomp_runtime::Cpu;
+use recomp_runtime::{runlog, Cpu};
+
+/// The arrangement the DOS version plays: `E`, written for General MIDI, which
+/// is what the runtime's synthesizer and its sound bank are.
+const MUSIC_SET: u8 = b'E';
+
+/// The music set's letter, 0x239f8: no arguments, the letter in `eax`, every
+/// other register kept. The original asks `AIL_MDI_driver_type`, and for most
+/// cards reads the driver's name in `mdi.ini`, which an unpacked disc needn't have.
+pub fn f_010139f8(cpu: &mut Cpu) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        let line = format!("music: set {} (General MIDI)", MUSIC_SET as char);
+        println!("{line}");
+        runlog::line(&line);
+    });
+    cpu.eax = u32::from(MUSIC_SET);
+    cpu.returned_to = cpu.pop();
+}
 
 /// AIL_install_DIG_INI, 0xa0c42.
 pub fn f_01090c42(cpu: &mut Cpu) { miles::install_dig_ini(cpu) }
@@ -72,8 +92,6 @@ pub fn f_01092e3e(cpu: &mut Cpu) { miles::set_sequence_volume(cpu) }
 pub fn f_01092f36(cpu: &mut Cpu) { miles::sequence_status(cpu) }
 /// AIL_set_XMIDI_master_volume, 0xa32ca.
 pub fn f_010932ca(cpu: &mut Cpu) { miles::set_xmidi_master_volume(cpu) }
-/// AIL_MDI_driver_type, 0xa351e.
-pub fn f_0109351e(cpu: &mut Cpu) { miles::mdi_driver_type(cpu) }
 /// AIL_branch_index, 0xa3d39.
 pub fn f_01093d39(cpu: &mut Cpu) { miles::branch_index(cpu) }
 /// AIL_register_trigger_callback, 0xa3e9c.

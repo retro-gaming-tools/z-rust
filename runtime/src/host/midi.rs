@@ -7,12 +7,15 @@
 //! the events are timed against the mixer's samples and played by `rustysynth`,
 //! with the free GeneralUser GS bank built into the program (see
 //! `assets/GeneralUser-GS-LICENSE.txt`), so it sounds like a good wavetable
-//! card of the time on every system.
+//! card of the time on every system, or with a SoundFont 2 bank of the
+//! player's (`choose_bank`).
 
 use crate::cpu::Cpu;
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 static SOUND_BANK: &[u8] = include_bytes!("../../assets/GeneralUser-GS.sf2");
 
@@ -73,14 +76,148 @@ pub struct Midi {
     right: Vec<f32>,
 }
 
-/// The built-in bank, read once and shared by every synthesizer.
+/// The largest bank of a player's that's taken: all its samples are held in memory.
+const LARGEST_BANK: u64 = 1 << 30;
+const NOT_SF2: &str = "it isn't a SoundFont 2 (.sf2) file";
+const DAMAGED: &str = "the file is cut off or damaged";
+
+/// The bank every synthesizer plays, once chosen or first needed.
+static BANK: OnceLock<Option<Arc<SoundFont>>> = OnceLock::new();
+
+fn built_in_bank() -> Option<Arc<SoundFont>> {
+    SoundFont::new(&mut &SOUND_BANK[..]).map(Arc::new).map_err(|error| println!("the MIDI sound bank can't be read: {error:?}")).ok()
+}
+
 fn bank() -> Option<Arc<SoundFont>> {
-    static BANK: std::sync::OnceLock<Option<Arc<SoundFont>>> = std::sync::OnceLock::new();
-    BANK.get_or_init(|| SoundFont::new(&mut &SOUND_BANK[..]).map(Arc::new).map_err(|error| println!("the MIDI sound bank can't be read: {error:?}")).ok()).clone()
+    BANK.get_or_init(built_in_bank).clone()
 }
 
 pub(crate) fn synthesizer() -> Option<Synthesizer> {
     Synthesizer::new(&bank()?, &SynthesizerSettings::new(RATE)).map_err(|error| println!("the MIDI synthesizer can't start: {error:?}")).ok()
+}
+
+thread_local! {
+    static SHIELDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a panic on this thread now is caught here, so it isn't a crash of the program.
+pub(crate) fn shielded() -> bool {
+    SHIELDED.with(|flag| flag.get())
+}
+
+/// Runs the synthesizer's code, which can panic on a player's bank that is wrong
+/// in a way it doesn't check. `None` when it did.
+fn shield<T>(work: impl FnOnce() -> T) -> Option<T> {
+    SHIELDED.with(|flag| flag.set(true));
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    SHIELDED.with(|flag| flag.set(false));
+    done.ok()
+}
+
+/// Renders a synthesizer. Should the bank make it fail, that stretch is silent
+/// and the notes sounding end, and the game goes on.
+pub(crate) fn render(synth: &mut Synthesizer, left: &mut [f32], right: &mut [f32]) {
+    if shield(|| synth.render(left, right)).is_none() {
+        left.fill(0.0);
+        right.fill(0.0);
+        shield(|| synth.note_off_all(true));
+    }
+}
+
+fn read_at(file: &mut (impl Read + Seek), at: u64, into: &mut [u8]) -> Result<(), String> {
+    file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(into)).map_err(|_| DAMAGED.to_string())
+}
+
+/// The name and size of the chunk at `at`, which has to end by `end`.
+fn chunk_at(file: &mut (impl Read + Seek), at: u64, end: u64) -> Result<([u8; 4], u64), String> {
+    let room = end.checked_sub(at + 8).ok_or(DAMAGED)?;
+    let mut head = [0; 8];
+    read_at(file, at, &mut head)?;
+    let size = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
+    if size > room {
+        return Err(DAMAGED.to_string());
+    }
+    Ok(([head[0], head[1], head[2], head[3]], size))
+}
+
+/// Checks every chunk's size against the file before `rustysynth` reads it: it
+/// reserves what a size field says before it reads, so a damaged file could ask
+/// for gigabytes.
+fn check_layout(file: &mut (impl Read + Seek), length: u64) -> Result<(), String> {
+    let mut head = [0; 12];
+    if length < 12 {
+        return Err(NOT_SF2.to_string());
+    }
+    read_at(file, 0, &mut head)?;
+    if &head[..4] == b"RIFF" && &head[8..] == b"DLS " {
+        return Err("it's a DLS bank, such as Windows' gm.dls: it has to be converted to .sf2 first".to_string());
+    }
+    if &head[..4] != b"RIFF" || &head[8..] != b"sfbk" {
+        return Err(NOT_SF2.to_string());
+    }
+    let mut at = 12;
+    for list in [b"INFO", b"sdta", b"pdta"] {
+        let (id, size) = chunk_at(file, at, length)?;
+        let mut kind = [0; 4];
+        if &id != b"LIST" || size < 4 {
+            return Err(DAMAGED.to_string());
+        }
+        read_at(file, at + 8, &mut kind)?;
+        if &kind != list {
+            return Err(DAMAGED.to_string());
+        }
+        let end = at + 8 + size;
+        let mut inner = at + 12;
+        while inner < end {
+            inner += 8 + chunk_at(file, inner, end)?.1;
+        }
+        at = end;
+    }
+    Ok(())
+}
+
+/// Reads a SoundFont 2 bank of the player's, or says why it can't be used.
+pub(crate) fn read_bank(path: &Path) -> Result<SoundFont, String> {
+    let unreadable = |error: std::io::Error| format!("it can't be read: {error}");
+    let about = std::fs::metadata(path).map_err(unreadable)?;
+    if !about.is_file() {
+        return Err(NOT_SF2.to_string());
+    }
+    if about.len() > LARGEST_BANK {
+        return Err("it's larger than 1 GB, and all of it would be held in memory".to_string());
+    }
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(unreadable)?);
+    check_layout(&mut file, about.len())?;
+    file.seek(SeekFrom::Start(0)).map_err(unreadable)?;
+    match shield(|| SoundFont::new(&mut file)) {
+        Some(Ok(bank)) => Ok(bank),
+        Some(Err(error)) => Err(error.to_string()),
+        None => Err(DAMAGED.to_string()),
+    }
+}
+
+/// The player's bank at `path`, or the built-in one when `path` is empty or
+/// can't be used, and the line that says which for the log.
+fn load_choice(path: &str) -> (Option<Arc<SoundFont>>, String) {
+    const BUILT_IN: &str = "the built-in GeneralUser GS";
+    if path.is_empty() {
+        return (None, format!("MIDI sound bank: {BUILT_IN}"));
+    }
+    match read_bank(Path::new(path)) {
+        Ok(bank) => (Some(Arc::new(bank)), format!("MIDI sound bank: {path}")),
+        Err(reason) => (None, format!("MIDI sound bank: {path} can't be used ({reason}), so {BUILT_IN}")),
+    }
+}
+
+/// Settles the bank the music plays on, before the game starts: `path` is the
+/// player's `.sf2`, or empty.
+pub(crate) fn choose_bank(path: &str) {
+    let (chosen, line) = load_choice(path);
+    println!("{line}");
+    crate::runlog::line(&line);
+    if let Some(chosen) = chosen {
+        let _ = BANK.set(Some(chosen));
+    }
 }
 
 impl Stream {
@@ -166,7 +303,7 @@ pub fn mix(cpu: &mut Cpu, mix: &mut [f32]) -> f32 {
                 }
             }
             if let Some(synth) = midi.synth.as_mut() {
-                synth.render(&mut midi.left[done..done + run], &mut midi.right[done..done + run]);
+                render(synth, &mut midi.left[done..done + run], &mut midi.right[done..done + run]);
             }
             done += run;
         }
@@ -351,5 +488,160 @@ mod tests {
     #[test]
     fn the_built_in_bank_loads() {
         assert!(synthesizer().is_some());
+    }
+
+    /// A file for one test, removed when it goes out of scope.
+    struct Temporary(std::path::PathBuf);
+
+    impl Temporary {
+        fn new(name: &str, bytes: &[u8]) -> Temporary {
+            let path = std::env::temp_dir().join(format!("z-bank-{}-{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            Temporary(path)
+        }
+    }
+
+    impl Drop for Temporary {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn chunk(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn list(kind: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = kind.to_vec();
+        chunks.iter().for_each(|each| body.extend_from_slice(each));
+        chunk(b"LIST", &body)
+    }
+
+    fn riff(form: &[u8], lists: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = form.to_vec();
+        lists.iter().for_each(|each| body.extend_from_slice(each));
+        chunk(b"RIFF", &body)
+    }
+
+    /// A bank of one preset, one instrument and one looped square wave.
+    fn small_bank(wave: &[u8]) -> Vec<u8> {
+        let name = |text: &str| {
+            let mut name = [0u8; 20];
+            name[..text.len()].copy_from_slice(text.as_bytes());
+            name.to_vec()
+        };
+        let words = |values: &[u16]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>();
+        let longs = |values: &[u32]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>();
+        let preset = |text: &str, bag: u16| [name(text), words(&[0, 0, bag]), longs(&[0, 0, 0])].concat();
+        let instrument = |text: &str, bag: u16| [name(text), words(&[bag])].concat();
+        let sample = |text: &str, places: [u32; 4]| [name(text), longs(&places), longs(&[22_050]), vec![60, 0], words(&[0, 1])].concat();
+        const INSTRUMENT: u16 = 41;
+        const SAMPLE_ID: u16 = 53;
+        const SAMPLE_MODES: u16 = 54;
+        let info = list(b"INFO", &[chunk(b"ifil", &words(&[2, 1])), chunk(b"INAM", b"small\0")]);
+        let data = list(b"sdta", &[chunk(b"smpl", wave)]);
+        let parameters = list(
+            b"pdta",
+            &[
+                chunk(b"phdr", &[preset("one", 0), preset("EOP", 1)].concat()),
+                chunk(b"pbag", &words(&[0, 0, 1, 0])),
+                chunk(b"pmod", &[0; 10]),
+                chunk(b"pgen", &words(&[INSTRUMENT, 0, 0, 0])),
+                chunk(b"inst", &[instrument("one", 0), instrument("EOI", 1)].concat()),
+                chunk(b"ibag", &words(&[0, 0, 2, 0])),
+                chunk(b"imod", &[0; 10]),
+                chunk(b"igen", &words(&[SAMPLE_MODES, 1, SAMPLE_ID, 0, 0, 0])),
+                chunk(b"shdr", &[sample("square", [0, 200, 8, 192]), sample("EOS", [0, 0, 0, 0])].concat()),
+            ],
+        );
+        riff(b"sfbk", &[info, data, parameters])
+    }
+
+    fn square_wave() -> Vec<u8> {
+        (0..256).flat_map(|index| if index / 25 % 2 == 0 { 12_000i16 } else { -12_000 }.to_le_bytes()).collect()
+    }
+
+    fn refusal(name: &str, bytes: &[u8]) -> String {
+        read_bank(&Temporary::new(name, bytes).0).err().expect("the bank was taken")
+    }
+
+    #[test]
+    fn a_players_bank_is_read_and_sounds() {
+        let file = Temporary::new("small.sf2", &small_bank(&square_wave()));
+        let bank = Arc::new(read_bank(&file.0).unwrap());
+        let mut synth = Synthesizer::new(&bank, &SynthesizerSettings::new(RATE)).unwrap();
+        synth.note_on(0, 60, 100);
+        let (mut left, mut right) = (vec![0.0; 4_410], vec![0.0; 4_410]);
+        render(&mut synth, &mut left, &mut right);
+        assert!(left.iter().any(|value| value.abs() > 0.01));
+    }
+
+    #[test]
+    fn a_missing_file_is_refused() {
+        let reason = read_bank(Path::new("/nowhere/at/all.sf2")).err().unwrap();
+        assert!(reason.contains("can't be read"), "{reason}");
+    }
+
+    #[test]
+    fn a_dls_bank_is_named_as_one() {
+        let reason = refusal("gm.dls", &riff(b"DLS ", &[chunk(b"colh", &[0; 4])]));
+        assert!(reason.contains("DLS"), "{reason}");
+    }
+
+    #[test]
+    fn other_files_are_not_banks() {
+        assert_eq!(refusal("text.sf2", b"a text, not a bank at all"), NOT_SF2);
+        assert_eq!(refusal("empty.sf2", b""), NOT_SF2);
+    }
+
+    #[test]
+    fn a_cut_off_bank_is_refused() {
+        let whole = small_bank(&square_wave());
+        for keep in [12, 20, whole.len() / 2, whole.len() - 1] {
+            assert_eq!(refusal("cut.sf2", &whole[..keep]), DAMAGED, "{keep} bytes kept");
+        }
+    }
+
+    #[test]
+    fn a_size_beyond_the_file_is_refused_before_memory_is_reserved() {
+        let mut bank = small_bank(&square_wave());
+        let at = bank.windows(4).position(|window| window == b"smpl").unwrap() + 4;
+        bank[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(refusal("huge.sf2", &bank), DAMAGED);
+    }
+
+    #[test]
+    fn a_compressed_bank_is_refused() {
+        let mut wave = b"OggS".to_vec();
+        wave.resize(64, 0);
+        let reason = refusal("packed.sf3", &small_bank(&wave));
+        assert!(reason.contains("SoundFont3"), "{reason}");
+    }
+
+    #[test]
+    fn damaged_tables_never_crash() {
+        let whole = small_bank(&square_wave());
+        let tables = whole.windows(4).position(|window| window == b"pdta").unwrap();
+        for at in tables..whole.len() {
+            let mut bank = whole.clone();
+            bank[at] ^= 0xff;
+            let file = Temporary::new("flipped.sf2", &bank);
+            if let Ok(bank) = read_bank(&file.0) {
+                let Ok(mut synth) = Synthesizer::new(&Arc::new(bank), &SynthesizerSettings::new(RATE)) else { continue };
+                synth.note_on(0, 100, 100);
+                render(&mut synth, &mut [0.0; 4_410], &mut [0.0; 4_410]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unusable_bank_falls_back_to_the_built_in_one() {
+        let (bank, line) = load_choice("/nowhere/at/all.sf2");
+        assert!(bank.is_none());
+        assert!(line.contains("/nowhere/at/all.sf2") && line.contains("built-in"), "{line}");
+        assert!(load_choice("").0.is_none());
     }
 }

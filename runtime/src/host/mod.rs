@@ -99,6 +99,15 @@ pub fn mod_enabled(cpu: &Cpu, file: &str) -> bool {
     !cpu.host.mods_off.contains(&file)
 }
 
+/// Shows a short line over the game for three seconds, in the frame
+/// counter's style, such as what a hotkey chose. Scripted runs log it.
+pub fn show_note(cpu: &mut Cpu, text: &str) {
+    println!("note: {text}");
+    if let Some(video) = cpu.host.video.as_mut() {
+        video.show_note(text);
+    }
+}
+
 /// Asks the player a yes or no question in a box, for mods. See `video::ask`.
 pub fn ask(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -> bool {
     video::ask(cpu, title, text, yes, no)
@@ -240,6 +249,8 @@ pub struct State {
     pub window_procedure: u32,
     pub messages: VecDeque<(u32, u32, u32)>,
     pub pointer: (u32, u32),
+    /// The real mouse's buttons, also without a window, for scripts.
+    pub real_mouse: video::RealMouse,
     pub pad: gamepad::Pad,
     /// The clock's last value, and how many reads in a row have returned it.
     pub clock_reads: (u32, u32),
@@ -328,6 +339,7 @@ impl State {
             window_procedure: 0,
             messages: VecDeque::new(),
             pointer: (320, 240),
+            real_mouse: video::RealMouse::default(),
             pad: gamepad::Pad::default(),
             clock_reads: (0, 0),
             display: (640, 480),
