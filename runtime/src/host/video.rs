@@ -34,6 +34,9 @@ const TEXTUREACCESS_STREAMING: c_int = 1;
 const EVENT_QUIT: u32 = 0x100;
 const EVENT_KEY_DOWN: u32 = 0x300;
 const EVENT_KEY_UP: u32 = 0x301;
+const EVENT_TEXT_INPUT: u32 = 0x303;
+const KEY_LEFT_SHIFT: u32 = 0x4000_00e1;
+const SCANCODE_LEFT_SHIFT: u32 = 225;
 const EVENT_MOUSE_MOTION: u32 = 0x400;
 const EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401;
 const EVENT_MOUSE_BUTTON_UP: u32 = 0x402;
@@ -66,7 +69,6 @@ const WM_LBUTTONDOWN: u32 = 0x201;
 const WM_LBUTTONUP: u32 = 0x202;
 const WM_RBUTTONDOWN: u32 = 0x204;
 const WM_RBUTTONUP: u32 = 0x205;
-const STATS_FRAMES: usize = 120;
 const BLEND_NONE: u32 = 0;
 const BLEND_ALPHA: u32 = 1;
 const MESSAGEBOX_ERROR: u32 = 0x10;
@@ -81,6 +83,12 @@ impl Event {
     }
     pub(crate) fn f32_at(&self, at: usize) -> f32 {
         f32::from_bits(self.u32_at(at))
+    }
+    fn u64_at(&self, at: usize) -> u64 {
+        u64::from_le_bytes(self.0[at..at + 8].try_into().unwrap())
+    }
+    fn set_u32(&mut self, at: usize, value: u32) {
+        self.0[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
     fn set_f32(&mut self, at: usize, value: f32) {
         self.0[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -103,6 +111,10 @@ struct GlScreen {
     shown: u32,
     /// Whether the surface went over it.
     overlay_shown: bool,
+    /// The overlay's pixels (`Video::hud`) on the card.
+    hud_texture: u32,
+    /// Whether the overlay goes over the picture.
+    hud_shown: bool,
     /// The rows of the picture to fill the window with, top and count, while
     /// a Windows video plays between black bars; `None` shows it all.
     crop: Option<(c_int, c_int)>,
@@ -164,7 +176,7 @@ impl GlScreen {
             }
             let set_scale: unsafe extern "C" fn(Pointer, f32, f32) -> bool = symbol(library, "SDL_SetRenderScale");
             set_scale(renderer, OVERLAY_SCALE as f32, OVERLAY_SCALE as f32);
-            let (frame, overlay) = (gl.texture(gl::LINEAR), gl.texture(gl::LINEAR));
+            let (frame, overlay, hud_texture) = (gl.texture(gl::LINEAR), gl.texture(gl::LINEAR), gl.texture(gl::NEAREST));
             let screen = GlScreen {
                 gl: Box::leak(Box::new(gl)),
                 cover,
@@ -173,6 +185,8 @@ impl GlScreen {
                 surface,
                 shown: 0,
                 overlay_shown: false,
+                hud_texture,
+                hud_shown: false,
                 crop: None,
                 swap: symbol(library, "SDL_GL_SwapWindow"),
                 size: symbol(library, "SDL_GetWindowSize"),
@@ -226,8 +240,11 @@ pub struct Video {
     /// A short line over the game and when it began (`host::show_note`).
     note: Option<(String, Instant)>,
     frame_times: VecDeque<f32>,
-    present_time: f32,
+    /// The frame counter and notes, drawn by the `recomp-hud` crate.
+    hud: Option<recomp_hud::Hud>,
     fullscreen: bool,
+    /// A character key just ran a port hotkey, so its text isn't typed too.
+    hotkey_typed: bool,
     /// Whether presenting waits for the display's refresh.
     vsync: bool,
     set_swap_interval: unsafe extern "C" fn(c_int) -> bool,
@@ -352,6 +369,13 @@ impl Video {
                 }
             };
             hide_cursor();
+            // Windows gives a game the characters the player's keyboard layout types
+            // (WM_CHAR), with Shift and dead keys, and text fields such as a save's
+            // name take them; SDL gives them only while text input is on.
+            let start_text_input: unsafe extern "C" fn(Pointer) -> bool = symbol(library, "SDL_StartTextInput");
+            if !start_text_input(window) {
+                println!("video: text input couldn't be turned on: typed names get no characters");
+            }
             let set_fullscreen: unsafe extern "C" fn(Pointer, bool) -> bool = symbol(library, "SDL_SetWindowFullscreen");
             if fullscreen {
                 // Wait until the system has made it so.
@@ -367,9 +391,10 @@ impl Video {
                 shown_frame: None,
                 stats: false,
                 note: None,
-                frame_times: VecDeque::with_capacity(STATS_FRAMES),
-                present_time: 0.0,
+                frame_times: VecDeque::with_capacity(recomp_hud::FRAMES),
+                hud: recomp_hud::Hud::load(library, sys::symbol),
                 fullscreen,
+                hotkey_typed: false,
                 vsync,
                 set_swap_interval: symbol(library, "SDL_GL_SetSwapInterval"),
                 set_render_vsync: symbol(library, "SDL_SetRenderVSync"),
@@ -549,6 +574,7 @@ impl Video {
             }
             let (mut width, mut height) = (0, 0);
             (screen.size_in_pixels)(self.window, &mut width, &mut height);
+            let window_height = height;
             (gl.bind_framebuffer)(gl::FRAMEBUFFER, 0);
             (gl.viewport)(0, 0, width, height);
             (gl.disable)(gl::SCISSOR_TEST);
@@ -587,6 +613,16 @@ impl Video {
                 screen.cover.draw(gl, screen.overlay, true, false);
                 (gl.disable)(gl::BLEND);
             }
+            if let Some(pixels) = self.hud.as_ref().filter(|_| screen.hud_shown).and_then(|hud| hud.pixels()) {
+                // Its own corner of the window, at the window's resolution.
+                (gl.viewport)(0, window_height - pixels.height, pixels.width, pixels.height);
+                (gl.bind_texture)(gl::TEXTURE_2D, screen.hud_texture);
+                (gl.tex_image)(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, pixels.width, pixels.height, 0, gl::RGBA, gl::UNSIGNED_BYTE, pixels.data);
+                (gl.enable)(gl::BLEND);
+                (gl.blend_func)(gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
+                screen.cover.draw(gl, screen.hud_texture, true, false);
+                (gl.disable)(gl::BLEND);
+            }
         }
     }
 
@@ -596,10 +632,7 @@ impl Video {
     }
 
     pub fn record_frame(&mut self, milliseconds: f32) {
-        if self.frame_times.len() == STATS_FRAMES {
-            self.frame_times.pop_front();
-        }
-        self.frame_times.push_back(milliseconds);
+        recomp_hud::record_frame(&mut self.frame_times, milliseconds);
     }
 
     /// Shows a line for `NOTE_TIME`, as `host::show_note` asks.
@@ -612,62 +645,28 @@ impl Video {
         self.note.as_ref().is_some_and(|(_, since)| since.elapsed() < NOTE_TIME)
     }
 
-    /// Draws the note in the frame counter's style, below it when it shows.
-    fn draw_note(&self) {
-        const LEFT: f32 = 4.0;
-        const GLYPH: f32 = 8.0;
-        const BELOW_STATS: f32 = 86.0;
-        let Some((text, _)) = self.note.as_ref().filter(|_| self.note_showing()) else { return };
-        let top = if self.stats { BELOW_STATS } else { 4.0 };
-        let line = CString::new(text.as_str()).unwrap_or_default();
-        unsafe {
-            (self.set_blend)(self.renderer, BLEND_ALPHA);
-            (self.set_color)(self.renderer, 0, 0, 0, 225);
-            let panel = [LEFT - 2.0, top - 2.0, text.len() as f32 * GLYPH + 4.0, GLYPH + 4.0];
-            (self.fill_rect)(self.renderer, panel.as_ptr());
-            (self.set_color)(self.renderer, 255, 255, 255, 255);
-            (self.debug_text)(self.renderer, LEFT, top, line.as_ptr());
-            (self.set_blend)(self.renderer, BLEND_NONE);
-        }
+    /// Draws the frame counter, when it's on, and the note, on `renderer`
+    /// with `scale` pixels to a unit.
+    fn draw_hud(&self, renderer: Pointer, scale: f32) {
+        let Some(hud) = self.hud.as_ref() else { return };
+        let note = self.note.as_ref().filter(|_| self.note_showing()).map(|(text, _)| text.as_str());
+        hud.draw(renderer, scale, self.stats.then_some(&self.frame_times), note);
     }
 
-    fn draw_stats(&self) {
-        const LEFT: f32 = 4.0;
-        const TOP: f32 = 4.0;
-        const GRAPH_TOP: f32 = 24.0;
-        const SECOND_LINE: f32 = 11.0;
-        const GRAPH_HEIGHT: f32 = 50.0; // A pixel is a millisecond.
-        const THIRTY_FPS: f32 = 1000.0 / 30.0;
-        const GOOD: f32 = THIRTY_FPS + 3.0; // Room for the timer's jitter.
-        const SLOW: f32 = 50.0;
-        let width = STATS_FRAMES as f32;
-        let bottom = TOP + GRAPH_TOP + GRAPH_HEIGHT;
-        let count = self.frame_times.len().max(1) as f32;
-        let average = self.frame_times.iter().sum::<f32>() / count;
-        let longest = self.frame_times.iter().fold(0.0f32, |a, b| a.max(*b));
-        let text = format!("{:.0} FPS {:.1} ms max {:.0}", 1000.0 / average.max(0.1), average, longest);
-        let text = CString::new(text).unwrap();
-        let shown = CString::new(format!("display {:.1} ms", self.present_time)).unwrap();
-        unsafe {
-            (self.set_blend)(self.renderer, BLEND_ALPHA);
-            (self.set_color)(self.renderer, 0, 0, 0, 225);
-            let panel = [LEFT - 2.0, TOP - 2.0, width + 56.0, GRAPH_TOP + GRAPH_HEIGHT + 4.0];
-            (self.fill_rect)(self.renderer, panel.as_ptr());
-            for (column, milliseconds) in self.frame_times.iter().enumerate() {
-                let (red, green) = if *milliseconds <= GOOD { (60, 220) } else if *milliseconds <= SLOW { (240, 200) } else { (240, 50) };
-                (self.set_color)(self.renderer, red, green, 60, 255);
-                let x = LEFT + column as f32;
-                (self.draw_line)(self.renderer, x, bottom, x, bottom - milliseconds.min(GRAPH_HEIGHT));
-            }
-            (self.set_color)(self.renderer, 255, 255, 255, 110);
-            for target in [1000.0 / 60.0, THIRTY_FPS] {
-                (self.draw_line)(self.renderer, LEFT, bottom - target, LEFT + width, bottom - target);
-            }
-            (self.set_color)(self.renderer, 255, 255, 255, 255);
-            (self.debug_text)(self.renderer, LEFT, TOP, text.as_ptr());
-            (self.debug_text)(self.renderer, LEFT, TOP + SECOND_LINE, shown.as_ptr());
-            (self.set_blend)(self.renderer, BLEND_NONE);
+    /// Makes the overlay's surface for this window's height and empties it,
+    /// and gives its renderer and the pixels a unit. None without OpenGL (the
+    /// window's own renderer draws the overlay then, a unit a pixel of the
+    /// game's 640x480 picture) or if SDL won't make it.
+    fn hud_for_gl(&mut self) -> Option<(Pointer, f32)> {
+        let screen = self.gl.as_ref()?;
+        let (mut width, mut height) = (0, 0);
+        unsafe { (screen.size_in_pixels)(self.window, &mut width, &mut height) };
+        let fit = self.hud.as_mut()?.fit(height)?;
+        if fit.made {
+            println!("overlay drawn at the window's resolution: {} pixels a unit, window {width}x{height}", fit.scale);
         }
+        self.hud.as_ref()?.clear(fit.renderer);
+        Some((fit.renderer, fit.scale))
     }
 }
 
@@ -836,6 +835,77 @@ pub(crate) fn script_mouse(cpu: &mut Cpu, button: u8, down: bool, dx: f32, dy: f
     handle_event(cpu, &event);
 }
 
+/// For the script's `keyboard:TEXT` step: each character typed on a US keyboard as
+/// SDL delivers it (Shift down if needed, the key down, its text, the key up),
+/// through the same code as a player's. `~` stands for a space, which ends a step.
+/// Needs no window: the events go straight to `handle_event`.
+pub(crate) fn script_typing(cpu: &mut Cpu, text: &str) {
+    for character in text.chars().map(|c| if c == '~' { ' ' } else { c }) {
+        let Some((scancode, key, shift)) = us_key(character) else {
+            println!("keyboard step: no US key types {character:?}, skipped");
+            continue;
+        };
+        let key_event = |cpu: &mut Cpu, kind: u32, scancode: u32, key: u32| {
+            let mut event = Event([0; 128]);
+            event.set_u32(0, kind);
+            event.set_u32(24, scancode);
+            event.set_u32(28, key);
+            event.0[36] = (kind == EVENT_KEY_DOWN) as u8;
+            handle_event(cpu, &event);
+        };
+        if shift {
+            key_event(cpu, EVENT_KEY_DOWN, SCANCODE_LEFT_SHIFT, KEY_LEFT_SHIFT);
+        }
+        key_event(cpu, EVENT_KEY_DOWN, scancode, key);
+        let typed = CString::new(character.to_string()).unwrap();
+        let mut event = Event([0; 128]);
+        event.set_u32(0, EVENT_TEXT_INPUT);
+        event.0[24..32].copy_from_slice(&(typed.as_ptr() as usize as u64).to_le_bytes());
+        handle_event(cpu, &event);
+        key_event(cpu, EVENT_KEY_UP, scancode, key);
+        if shift {
+            key_event(cpu, EVENT_KEY_UP, SCANCODE_LEFT_SHIFT, KEY_LEFT_SHIFT);
+        }
+    }
+}
+
+/// The SDL scancode and keycode of the key that types `character` on a US
+/// keyboard, and whether Shift goes with it.
+fn us_key(character: char) -> Option<(u32, u32, bool)> {
+    Some(match character {
+        'a'..='z' => (4 + character as u32 - 'a' as u32, character as u32, false),
+        'A'..='Z' => (4 + character as u32 - 'A' as u32, character.to_ascii_lowercase() as u32, true),
+        '1'..='9' => (30 + character as u32 - '1' as u32, character as u32, false),
+        '0' => (39, '0' as u32, false),
+        ' ' => (44, ' ' as u32, false),
+        '-' => (45, '-' as u32, false),
+        '_' => (45, '-' as u32, true),
+        '=' => (46, '=' as u32, false),
+        ',' => (54, ',' as u32, false),
+        '.' => (55, '.' as u32, false),
+        '!' => (30, '1' as u32, true),
+        _ => return None,
+    })
+}
+
+/// The character code Windows would give the game for `character` in WM_CHAR: the
+/// game's code page is Windows-1252 (English, German, French), the same as Unicode up
+/// to 0xff except for 0x80-0x9f. None for anything else. What the game then takes is
+/// its own business.
+fn windows_character(character: char) -> Option<u32> {
+    const HIGH: [(char, u32); 27] = [
+        ('€', 0x80), ('‚', 0x82), ('ƒ', 0x83), ('„', 0x84), ('…', 0x85), ('†', 0x86), ('‡', 0x87),
+        ('ˆ', 0x88), ('‰', 0x89), ('Š', 0x8a), ('‹', 0x8b), ('Œ', 0x8c), ('Ž', 0x8e), ('‘', 0x91),
+        ('’', 0x92), ('“', 0x93), ('”', 0x94), ('•', 0x95), ('–', 0x96), ('—', 0x97), ('˜', 0x98),
+        ('™', 0x99), ('š', 0x9a), ('›', 0x9b), ('œ', 0x9c), ('ž', 0x9e), ('Ÿ', 0x9f),
+    ];
+    let code = character as u32;
+    match code {
+        0x20..=0x7e | 0xa0..=0xff => Some(code),
+        _ => HIGH.iter().find(|(c, _)| *c == character).map(|(_, code)| *code),
+    }
+}
+
 pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
     match event.u32_at(0) {
         EVENT_QUIT => std::process::exit(0),
@@ -911,11 +981,8 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
         }
         kind @ (EVENT_GAMEPAD_BUTTON_DOWN | EVENT_GAMEPAD_BUTTON_UP) => {
             let down = kind == EVENT_GAMEPAD_BUTTON_DOWN;
-            // A button the player made a hotkey does that and doesn't reach the game.
-            if run_hotkey(cpu, crate::host::hotkeys::action(crate::host::hotkeys::pad(event.0[20])), down) {
-                return;
-            }
-            gamepad::set_button(cpu, event.0[20], down);
+            let hotkey = crate::host::hotkeys::action(crate::host::hotkeys::pad(event.0[20]));
+            pad_button(cpu, hotkey, event.0[20], down);
         }
         kind @ (EVENT_KEY_DOWN | EVENT_KEY_UP) => {
             let key = event.u32_at(28);
@@ -935,10 +1002,15 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
             }
             // The port's own keys, as the launcher's "Hotkeys..." page set them.
             if run_hotkey(cpu, crate::host::hotkeys::action(key), down) {
+                if down && (32..127).contains(&key) {
+                    if let Some(video) = cpu.host.video.as_mut() {
+                        video.hotkey_typed = true;
+                    }
+                }
                 return;
             }
             cpu.host.input.key(event.u32_at(24), down);
-            // A DOS program reads the keyboard itself, from its interrupt.
+            // A DOS program reads the keyboard itself, from its interrupt, Shift included.
             if cpu.host.timers.dos && event.0[37] == 0 {
                 if let Some(code) = super::dinput::code_of_scancode(event.u32_at(24)) {
                     super::pc::key(cpu, code, down);
@@ -946,10 +1018,31 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
             }
             if let Some(code) = virtual_key(key) {
                 cpu.host.post((if down { WM_KEYDOWN } else { WM_KEYUP }, code, 0));
-                // Windows sends a character for Enter, Backspace, Tab and Escape
-                // too, and text fields such as a save's name wait for it.
-                if down && ((32..127).contains(&key) || matches!(key, 8 | 9 | 13 | 27)) {
-                    cpu.host.post((WM_CHAR, key, 0));
+            }
+            // Windows sends a character for Enter, Backspace, Tab and Escape too, and
+            // text fields such as a save's name wait for it. Other characters come as
+            // text (EVENT_TEXT_INPUT), in the player's keyboard layout: SDL's keycode
+            // knows no Shift, and keys like "-" have no virtual key here (the shared
+            // runtime's fix of 2026-12-15, Drakan's of 2026-12-12).
+            if down && matches!(key, 8 | 9 | 13 | 27) {
+                cpu.host.post((WM_CHAR, key, 0));
+            }
+        }
+        EVENT_TEXT_INPUT => {
+            if let Some(video) = cpu.host.video.as_mut() {
+                if std::mem::take(&mut video.hotkey_typed) {
+                    return;
+                }
+            }
+            let text = event.u64_at(24) as usize as *const c_char;
+            if text.is_null() {
+                return;
+            }
+            let text = unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy();
+            for character in text.chars() {
+                match windows_character(character) {
+                    Some(code) => cpu.host.post((WM_CHAR, code, 0)),
+                    None => println!("keyboard: {character:?} has no character in the game's code page, not typed"),
                 }
             }
         }
@@ -987,6 +1080,13 @@ pub fn script_hotkey(cpu: &mut Cpu, name: &str) {
     run_hotkey(cpu, hotkeys::action(hotkeys::key(index)), true);
 }
 
+/// A controller button: one the player made a hotkey does that and doesn't reach the game.
+fn pad_button(cpu: &mut Cpu, hotkey: Option<usize>, button: u8, down: bool) {
+    if !run_hotkey(cpu, hotkey, down) {
+        gamepad::set_button(cpu, button, down);
+    }
+}
+
 /// Does what a hotkey (a key or controller button the launcher's "Hotkeys..." page set)
 /// stands for, on its press. True when it was one, so the game doesn't get it.
 fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
@@ -1009,12 +1109,33 @@ fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
     true
 }
 
+/// Keeps which keys and buttons are held, for scrolling. Every loop that takes the
+/// window's events calls it, the menu's and the dialogs' too, so that a key let go
+/// while one is open doesn't go on scrolling. One made a hotkey doesn't scroll.
+pub(crate) fn note_held(cpu: &mut Cpu, event: &Event) {
+    use crate::host::hotkeys;
+    match event.u32_at(0) {
+        kind @ (EVENT_KEY_DOWN | EVENT_KEY_UP) => {
+            let down = kind == EVENT_KEY_DOWN && hotkeys::action(event.u32_at(28)).is_none();
+            cpu.host.scroll.key(event.u32_at(24), down);
+        }
+        kind @ (EVENT_GAMEPAD_BUTTON_DOWN | EVENT_GAMEPAD_BUTTON_UP) => {
+            let button = event.0[20];
+            let down = kind == EVENT_GAMEPAD_BUTTON_DOWN && hotkeys::action(hotkeys::pad(button)).is_none();
+            cpu.host.scroll.button(button, down);
+        }
+        EVENT_GAMEPAD_REMOVED => cpu.host.scroll.controller_removed(),
+        _ => {}
+    }
+}
+
 /// Reads input and shows the current frame, at most once per display refresh.
 pub fn pump(cpu: &mut Cpu) {
     let Some(mut video) = cpu.host.video.take() else { return };
     let mut event = Event([0; 128]);
     while unsafe { (video.poll_event)(&mut event) } {
         video.convert(&mut event);
+        note_held(cpu, &event);
         cpu.host.video = Some(video);
         handle_event(cpu, &event);
         video = cpu.host.video.take().unwrap();
@@ -1048,31 +1169,21 @@ pub fn pump(cpu: &mut Cpu) {
                 Some(Picture::Pixels(pixels as *const c_void, WIDTH, HEIGHT, gl::RGB, gl::UNSIGNED_SHORT_5_6_5))
             });
             if let Some(screen) = video.gl.as_mut() {
-                screen.crop = match crate::host::ddraw::video_bar(cpu) {
-                    // An all-black frame (u32::MAX) says nothing about the
-                    // bars: keep what was seen. (Cast unclamped, it became -1,
-                    // which stuck as the smallest and showed the whole frame.)
-                    Some(u32::MAX) => screen.crop.or(Some((HEIGHT / 2, 0))),
-                    Some(bar) => {
-                        let bar = (bar as c_int).min(HEIGHT / 2);
-                        let bar = screen.crop.map_or(bar, |(top, _)| top.min(bar));
-                        Some((bar, HEIGHT - 2 * bar))
-                    }
-                    None => None,
-                };
+                screen.crop = crate::host::ddraw::video_bar(cpu).map(|bar| {
+                    let bar = (bar as c_int).min(HEIGHT / 2);
+                    (bar, HEIGHT - 2 * bar)
+                });
             }
             if let Some(picture) = picture {
                 let started = Instant::now();
-                let overlay = video.stats || video.note_showing();
-                if overlay {
-                    video.clear_overlay();
+                let hud = (video.stats || video.note_showing()).then(|| video.hud_for_gl()).flatten();
+                if let Some((renderer, scale)) = hud {
+                    video.draw_hud(renderer, scale);
                 }
-                if video.stats {
-                    video.draw_stats();
+                if let Some(screen) = video.gl.as_mut() {
+                    screen.hud_shown = hud.is_some();
                 }
-                video.draw_note();
-                video.present_gl(picture, overlay);
-                video.present_time += (started.elapsed().as_secs_f32() * 1000.0 - video.present_time) * 0.05;
+                video.present_gl(picture, false);
                 cpu.host.presented += started.elapsed().as_secs_f64();
                 video.last_present = Instant::now();
             }
@@ -1092,17 +1203,122 @@ pub fn pump(cpu: &mut Cpu) {
                 (video.set_color)(video.renderer, 0, 0, 0, 255);
                 (video.render_clear)(video.renderer);
                 (video.render_texture)(video.renderer, video.texture, std::ptr::null(), std::ptr::null());
-                if video.stats {
-                    video.draw_stats();
-                }
-                video.draw_note();
+                video.draw_hud(video.renderer, 1.0);
                 (video.render_present)(video.renderer);
             }
-            // Smoothed, so the number can be read.
-            video.present_time += (started.elapsed().as_secs_f32() * 1000.0 - video.present_time) * 0.05;
             cpu.host.presented += started.elapsed().as_secs_f64();
             video.last_present = Instant::now();
         }
     }
     cpu.host.video = Some(video);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The characters the game got in WM_CHAR, in order.
+    fn typed(cpu: &Cpu) -> String {
+        cpu.host.messages.iter().filter(|m| m.0 == WM_CHAR).map(|m| char::from_u32(m.1).unwrap_or('?')).collect()
+    }
+
+    #[test]
+    fn a_typed_save_name_reaches_the_game_with_capitals_and_punctuation() {
+        // Through the player's path: SDL's key events and its text, as typed with
+        // Shift on a US keyboard. Each character arrives once.
+        let mut cpu = crate::cpu::test_cpu();
+        script_typing(&mut cpu, "Te~st-1_.");
+        assert_eq!(typed(&cpu), "Te st-1_.");
+    }
+
+    #[test]
+    fn typed_text_is_given_in_the_games_code_page() {
+        for character in [' ', 'A', 'z', '-', '_', '~'] {
+            assert_eq!(windows_character(character), Some(character as u32));
+        }
+        assert_eq!(windows_character('ä'), Some(0xe4));
+        assert_eq!(windows_character('ß'), Some(0xdf));
+        assert_eq!(windows_character('é'), Some(0xe9));
+        assert_eq!(windows_character('€'), Some(0x80));
+        assert_eq!(windows_character('Ж'), None);
+        assert_eq!(windows_character('\u{7f}'), None);
+    }
+
+    /// What SDL sends for a real controller, not the script's shortcut past it.
+    #[test]
+    fn a_controllers_stick_events_move_the_pointer() {
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.pointer = (320, 240);
+        for (axis, value) in [(0u8, i16::MAX), (1, i16::MIN)] {
+            let mut event = Event([0; 128]);
+            event.set_u32(0, EVENT_GAMEPAD_AXIS);
+            event.0[20] = axis;
+            event.0[24..26].copy_from_slice(&value.to_le_bytes());
+            handle_event(&mut cpu, &event);
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        gamepad::advance(&mut cpu);
+        let (x, y) = cpu.host.pointer;
+        assert!(x > 320 && y < 240, "the pointer is at {x},{y}");
+        // A Windows program hears of it as a mouse movement.
+        assert_eq!(cpu.host.messages.back(), Some(&(WM_MOUSEMOVE, 0, x | (y << 16))));
+    }
+
+    /// What SDL sends for a real controller, in a mission.
+    #[test]
+    fn a_controllers_buttons_are_the_games_keys_in_a_mission() {
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.pad_keys.ask(false, Instant::now());
+        for kind in [EVENT_GAMEPAD_BUTTON_DOWN, EVENT_GAMEPAD_BUTTON_UP] {
+            let mut event = Event([0; 128]);
+            event.set_u32(0, kind);
+            event.0[20] = gamepad::BUTTON_NORTH;
+            handle_event(&mut cpu, &event);
+        }
+        assert_eq!(cpu.host.pad_keys.ask(false, Instant::now()).map(|key| key as u8), Some(b'a'));
+    }
+
+    #[test]
+    fn a_hotkey_wins_over_the_games_key_on_the_same_button() {
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.pad_keys.ask(false, Instant::now());
+        pad_button(&mut cpu, Some(crate::host::hotkeys::STATS), gamepad::BUTTON_WEST, true);
+        pad_button(&mut cpu, Some(crate::host::hotkeys::STATS), gamepad::BUTTON_WEST, false);
+        assert_eq!(cpu.host.pad_keys.ask(false, Instant::now()), None);
+        pad_button(&mut cpu, None, gamepad::BUTTON_WEST, true);
+        assert!(cpu.host.pad_keys.ask(false, Instant::now()).is_some());
+    }
+
+    #[test]
+    fn held_arrows_and_the_d_pad_are_kept_for_scrolling() {
+        let mut cpu = crate::cpu::test_cpu();
+        let mut key = Event([0; 128]);
+        key.set_u32(0, EVENT_KEY_DOWN);
+        key.set_u32(24, 79);
+        key.set_u32(28, 0x4000_004f);
+        note_held(&mut cpu, &key);
+        let mut button = Event([0; 128]);
+        button.set_u32(0, EVENT_GAMEPAD_BUTTON_DOWN);
+        button.0[20] = gamepad::BUTTON_DPAD_UP;
+        note_held(&mut cpu, &button);
+        assert_eq!(cpu.host.scroll.direction(), (1, -1));
+        key.set_u32(0, EVENT_KEY_UP);
+        note_held(&mut cpu, &key);
+        button.set_u32(0, EVENT_GAMEPAD_REMOVED);
+        note_held(&mut cpu, &button);
+        assert_eq!(cpu.host.scroll.direction(), (0, 0));
+    }
+
+    #[test]
+    fn enter_backspace_tab_and_escape_are_characters_too() {
+        let mut cpu = crate::cpu::test_cpu();
+        for key in [13, 8, 9, 27] {
+            let mut event = Event([0; 128]);
+            event.set_u32(0, EVENT_KEY_DOWN);
+            event.set_u32(28, key);
+            handle_event(&mut cpu, &event);
+        }
+        let codes: Vec<u32> = cpu.host.messages.iter().filter(|m| m.0 == WM_CHAR).map(|m| m.1).collect();
+        assert_eq!(codes, [13, 8, 9, 27]);
+    }
 }

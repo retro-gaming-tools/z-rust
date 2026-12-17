@@ -23,13 +23,18 @@ const TRIGGER_PRESS: f32 = 0.5;
 const TRIGGER_RELEASE: f32 = 0.3;
 pub const BUTTON_SOUTH: u8 = 0;
 pub const BUTTON_EAST: u8 = 1;
+pub const BUTTON_WEST: u8 = 2;
+pub const BUTTON_NORTH: u8 = 3;
 pub const BUTTON_START: u8 = 6;
+pub const BUTTON_LEFT_STICK: u8 = 7;
+pub const BUTTON_RIGHT_STICK: u8 = 8;
+pub const BUTTON_LEFT_SHOULDER: u8 = 9;
 const BUTTON_BACK: u8 = 4;
 const BUTTON_RIGHT_SHOULDER: u8 = 10;
-const BUTTON_DPAD_UP: u8 = 11;
-const BUTTON_DPAD_DOWN: u8 = 12;
-const BUTTON_DPAD_LEFT: u8 = 13;
-const BUTTON_DPAD_RIGHT: u8 = 14;
+pub const BUTTON_DPAD_UP: u8 = 11;
+pub const BUTTON_DPAD_DOWN: u8 = 12;
+pub const BUTTON_DPAD_LEFT: u8 = 13;
+pub const BUTTON_DPAD_RIGHT: u8 = 14;
 const KEY_ESCAPE: u32 = 0x1b;
 const KEY_LEFT: u32 = 0x25;
 const KEY_UP: u32 = 0x26;
@@ -86,6 +91,47 @@ pub fn set_axis(cpu: &mut Cpu, axis: u8, value: f32) {
     }
 }
 
+/// How far a stick goes to count as one step in a menu, and how far back it
+/// comes before it can make another.
+const STEP_PRESS: f32 = 0.5;
+const STEP_RELEASE: f32 = 0.3;
+
+/// The sticks in the port's own menus, where a push of either is one press of
+/// the d-pad.
+#[derive(Default)]
+pub struct StickSteps {
+    sticks: [[f32; 2]; 2],
+    pushed: [bool; 2],
+}
+
+impl StickSteps {
+    /// The way to go, across and down, when an axis makes a new push.
+    fn turn(&mut self, axis: u8, value: f32) -> Option<(i32, i32)> {
+        let (stick, along) = ((axis / 2) as usize, (axis % 2) as usize);
+        self.sticks.get_mut(stick)?[along] = value;
+        if self.pushed[stick] {
+            self.pushed[stick] = self.sticks[stick].iter().any(|value| value.abs() >= STEP_RELEASE);
+            return None;
+        }
+        if value.abs() < STEP_PRESS {
+            return None;
+        }
+        self.pushed[stick] = true;
+        let way = value.signum() as i32;
+        Some(if along == 0 { (way, 0) } else { (0, way) })
+    }
+}
+
+/// An axis moved while one of the port's menus is open: the step it makes
+/// there. Where the sticks are is kept for the game, so that one let go in the
+/// menu doesn't go on moving the pointer after it.
+pub fn menu_axis(cpu: &mut Cpu, steps: &mut StickSteps, axis: u8, value: f32) -> Option<(i32, i32)> {
+    if axis < AXIS_LEFT_TRIGGER {
+        set_axis(cpu, axis, value);
+    }
+    steps.turn(axis, value)
+}
+
 /// A trigger is a button with two thresholds, so a finger resting near one
 /// doesn't click over and over.
 fn set_trigger(cpu: &mut Cpu, index: usize, button: u8, value: f32) {
@@ -136,6 +182,10 @@ pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
         }
         return;
     }
+    // In a mission, some buttons are the game's own keys.
+    if cpu.host.pad_keys.button(button, down, Instant::now()) {
+        return;
+    }
     let (x, y) = cpu.host.pointer;
     let position = x | (y << 16);
     let mouse = |pressed, released, flag| (if down { pressed } else { released }, flag);
@@ -160,4 +210,79 @@ pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
         _ => return,
     };
     cpu.host.post((if down { WM_KEYDOWN } else { WM_KEYUP }, key, 0));
+    // A DOS program gets no messages: it reads the keyboard from its interrupt.
+    if cpu.host.timers.dos {
+        if let Some(code) = super::dinput::code_of_virtual_key(key) {
+            super::pc::key(cpu, code, down);
+        }
+    }
+}
+
+/// The button a script step names: `pad:start`, `paddown:up`.
+pub fn button_named(name: &str) -> Option<u8> {
+    Some(match name {
+        "south" => BUTTON_SOUTH,
+        "east" => BUTTON_EAST,
+        "west" => BUTTON_WEST,
+        "north" => BUTTON_NORTH,
+        "lb" => BUTTON_LEFT_SHOULDER,
+        "leftstick" => BUTTON_LEFT_STICK,
+        "rightstick" => BUTTON_RIGHT_STICK,
+        "start" => BUTTON_START,
+        "up" => BUTTON_DPAD_UP,
+        "down" => BUTTON_DPAD_DOWN,
+        "left" => BUTTON_DPAD_LEFT,
+        "right" => BUTTON_DPAD_RIGHT,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_push_of_either_stick_is_one_step_in_a_menu() {
+        let mut cpu = crate::cpu::test_cpu();
+        let mut steps = StickSteps::default();
+        let mut turn = |axis, value| menu_axis(&mut cpu, &mut steps, axis, value);
+        // Left stick down: one step, however long it's held or wobbles.
+        assert_eq!(turn(1, 0.2), None);
+        assert_eq!(turn(1, 0.6), Some((0, 1)));
+        assert_eq!(turn(1, 1.0), None);
+        assert_eq!(turn(0, 0.7), None);
+        assert_eq!(turn(1, 0.4), None);
+        // Both its axes have to come back before the next.
+        assert_eq!(turn(1, 0.0), None);
+        assert_eq!(turn(1, -0.9), None);
+        assert_eq!(turn(1, 0.0), None);
+        assert_eq!(turn(0, 0.0), None);
+        assert_eq!(turn(1, -0.9), Some((0, -1)));
+        // The right stick counts on its own, and triggers don't step.
+        assert_eq!(turn(2, 0.8), Some((1, 0)));
+        assert_eq!(turn(AXIS_RIGHT_TRIGGER, 1.0), None);
+    }
+
+    #[test]
+    fn start_is_escape_except_in_a_mission() {
+        let mut cpu = crate::cpu::test_cpu();
+        set_button(&mut cpu, BUTTON_START, true);
+        set_button(&mut cpu, BUTTON_START, false);
+        let escape = [(WM_KEYDOWN, KEY_ESCAPE, 0), (WM_KEYUP, KEY_ESCAPE, 0)];
+        assert_eq!(cpu.host.messages, escape);
+        cpu.host.messages.clear();
+        cpu.host.pad_keys.ask(false, Instant::now());
+        set_button(&mut cpu, BUTTON_START, true);
+        set_button(&mut cpu, BUTTON_START, false);
+        assert!(cpu.host.messages.is_empty());
+        assert_eq!(cpu.host.pad_keys.ask(false, Instant::now()).map(|key| key as u8), Some(b'm'));
+    }
+
+    #[test]
+    fn a_stick_let_go_in_a_menu_is_let_go_for_the_game() {
+        let mut cpu = crate::cpu::test_cpu();
+        set_axis(&mut cpu, 0, 1.0);
+        menu_axis(&mut cpu, &mut StickSteps::default(), 0, 0.0);
+        assert_eq!(cpu.host.pad.sticks, [[0.0; 2]; 2]);
+    }
 }

@@ -1,7 +1,7 @@
 //! Telling an installed DOS copy from one that holds its disc, and finding a
 //! disc chosen as a folder or by a file in it (no game data: empty files).
 
-use super::{disc_for, disc_target, game_copy, holds_disc, own_folder_name};
+use super::{disc_for, disc_target, game_copy, holds_disc, own_folder_name, same_source};
 use std::path::{Path, PathBuf};
 
 fn folder(name: &str) -> PathBuf {
@@ -65,9 +65,61 @@ fn a_folder_holding_the_disc_stays_in_use() {
     let mine = beside.join(format!("{own}-zed"));
     std::fs::create_dir_all(&mine).unwrap();
     assert_eq!(disc_target(&beside, "-zed", |_| true), mine);
-    // A copy of a read-only folder, the same way.
-    assert_eq!(game_copy(&beside, |_| false), (beside.join(&own), false));
-    assert_eq!(game_copy(&beside, |folder| folder == beside.join("game")), (beside.join("game"), true));
+    // A copy of a read-only folder, the same way; earlier builds' copies had no ending.
+    let free = folder("copies");
+    assert_eq!(game_copy(&free, "", |_| false), (free.join(&own), false));
+    std::fs::create_dir_all(free.join("game")).unwrap();
+    assert_eq!(game_copy(&free, "-zed", |folder| folder == free.join("game")), (free.join("game"), true));
+    // The port's folder holds another release: the next one.
+    std::fs::create_dir_all(free.join(&own)).unwrap();
+    assert_eq!(game_copy(&free, "", |_| false), (free.join(format!("{own}-2")), false));
+}
+
+/// Two releases with the same file names, as the German and French discs.
+fn release(name: &str, text: &str) -> PathBuf {
+    let release = folder(name);
+    std::fs::write(release.join("WINZ.EXE"), b"program").unwrap();
+    std::fs::create_dir_all(release.join("Z")).unwrap();
+    std::fs::write(release.join("Z").join("TEXT.DAT"), text).unwrap();
+    std::fs::write(release.join("Z").join("SAVE0.Z95"), b"empty").unwrap();
+    release
+}
+
+fn source(folder: &Path) -> (String, Vec<(String, u64)>) {
+    let files = crate::host::disc::folder_files(folder);
+    (crate::host::disc::fingerprint(files.iter().cloned()), files)
+}
+
+#[test]
+fn a_copy_says_what_it_was_copied_from() {
+    let (german, french) = (release("source-german", "deutscher Text"), release("source-french", "le texte en francais"));
+    let copies = folder("source-copies");
+    let copy = copies.join("copy");
+    crate::host::disc::copy_folder(&german, &copy, &mut |_, _| {}).unwrap();
+    let (german_source, german_files) = source(&german);
+    let (french_source, french_files) = source(&french);
+    assert_ne!(german_source, french_source);
+    assert!(same_source(&copy, &german_source, &german_files));
+    assert!(!same_source(&copy, &french_source, &french_files));
+    // Saves the game writes later don't change what it was copied from.
+    std::fs::write(copy.join("Z").join("SAVE0.Z95"), b"a saved game").unwrap();
+    assert!(same_source(&copy, &german_source, &german_files));
+}
+
+#[test]
+fn an_earlier_builds_copy_counts_by_its_files_and_sizes() {
+    let german = release("earlier-german", "deutscher Text");
+    let french = release("earlier-french", "le texte en francais");
+    let (german_source, german_files) = source(&german);
+    let (french_source, french_files) = source(&french);
+    // A copy with no note of its source, as earlier builds made, with a save the game wrote.
+    let earlier = release("earlier-copy", "deutscher Text");
+    std::fs::write(earlier.join("Z").join("SAVE0.Z95"), b"a saved game").unwrap();
+    assert!(!same_source(&earlier, &french_source, &french_files));
+    assert!(same_source(&earlier, &german_source, &german_files));
+    // It's noted now: the French files are no longer even looked at.
+    assert_eq!(crate::host::disc::copied_from(&earlier, &german_source), Some(true));
+    assert_eq!(crate::host::disc::copied_from(&earlier, &french_source), Some(false));
 }
 
 #[test]

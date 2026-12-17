@@ -5,8 +5,12 @@
 //! key), `mousedown:N`, `mouseup:N` and `mousemove:DX,DY` (real mouse events),
 //! `type:TEXT` (characters, as typed), `fps` (the
 //! frame rate since the last `fps`), `stick:X,Y` (the left stick, from -1 to 1),
-//! `pad:south`, `pad:east` or `pad:start` (a controller button), `trigger:rt` or
-//! `trigger:lt` (a trigger pressed and released), `peek:ADDRESS` (prints the
+//! `pad:south`, `pad:east`, `pad:west`, `pad:north`, `pad:lb`, `pad:leftstick`,
+//! `pad:rightstick`, `pad:start` or the D-pad's `pad:up`, `pad:down`,
+//! `pad:left` and `pad:right` (a controller button; `paddown:` and `padup:` hold
+//! it and let go), `keydown:CODE` and `keyup:CODE` (a held key), `trigger:rt` or
+//! `trigger:lt` (a trigger pressed and released), `expect:ADDRESS,VALUE,MASK`
+//! and `expectnot:` (end the run when memory isn't or is that), `peek:ADDRESS` (prints the
 //! 32-bit value there, in hex), `answer:yes` or `answer:no` (how questions a
 //! mod asks are answered, since there's no window to click) and `quit`.
 //! For a game with a Windows menu bar: `command:ID` sends a menu command (in
@@ -239,6 +243,23 @@ pub fn advance(cpu: &mut Cpu) {
                 }
                 None => println!("no frame yet for {value}"),
             },
+            // Where the game is: the code addresses on its stack (return
+            // addresses, innermost first) and its registers, as `report_stall`
+            // prints them, which a DOS program never triggers.
+            "stack" => {
+                let low = cpu.functions.keys().min().copied().unwrap_or(0);
+                let high = cpu.functions.keys().max().copied().unwrap_or(0);
+                let found: Vec<String> = (0..512u32)
+                    .map(|index| cpu.r32(cpu.esp.wrapping_add(index * 4)))
+                    .filter(|value| (low..=high).contains(value) && !cpu.functions.contains_key(value))
+                    .map(|value| format!("{value:x}"))
+                    .collect();
+                println!("stack {value}: frame {}, code on the stack: {}", cpu.host.draw.frames, found.join(" "));
+                println!(
+                    "stack {value}: eax {:x} ebx {:x} ecx {:x} edx {:x} esi {:x} edi {:x} ebp {:x} esp {:x}",
+                    cpu.eax, cpu.ebx, cpu.ecx, cpu.edx, cpu.esi, cpu.edi, cpu.ebp, cpu.esp
+                );
+            }
             // The wider battlefield a mod built from extra drawing passes.
             "wide" => match ddraw::wide_frame(cpu) {
                 Some((width, height, pixels)) => {
@@ -324,16 +345,30 @@ pub fn advance(cpu: &mut Cpu) {
                 cpu.host.post((WM_KEYUP, code, 0));
             }
             // A key held as long as a player holds it: `keydown:13 wait:0.15 keyup:13`.
+            "keydown" | "keyup" if cpu.host.timers.dos => {
+                let code = value.parse().unwrap_or(0);
+                cpu.host.scroll.virtual_key(code, name == "keydown");
+                cpu.host.post((if name == "keydown" { WM_KEYDOWN } else { WM_KEYUP }, code, 0));
+                if let Some(scancode) = crate::host::dinput::code_of_virtual_key(code) {
+                    crate::host::pc::key(cpu, scancode, name == "keydown");
+                }
+            }
             "keydown" => {
                 let code = value.parse().unwrap_or(0);
+                cpu.host.scroll.virtual_key(code, true);
                 cpu.host.post((WM_KEYDOWN, code, 0));
                 if matches!(code, 8 | 9 | 13 | 27) {
                     cpu.host.post((WM_CHAR, code, 0));
                 }
             }
             "keyup" => {
+                cpu.host.scroll.virtual_key(value.parse().unwrap_or(0), false);
                 cpu.host.post((WM_KEYUP, value.parse().unwrap_or(0), 0));
             }
+            // `keyboard:TEXT`: typed on a real (US) keyboard through SDL's key and text
+            // events, as a player types; `~` is a space. `type:` posts the characters
+            // straight to the game instead.
+            "keyboard" => crate::host::video::script_typing(cpu, value),
             "type" => {
                 for character in value.chars().filter(char::is_ascii) {
                     let code = character.to_ascii_uppercase() as u32;
@@ -354,15 +389,18 @@ pub fn advance(cpu: &mut Cpu) {
             // `expect:ADDRESS,VALUE[,MASK]`, all in hex: ends the run with an
             // error when the 32-bit value there, masked, differs, so a check
             // can prove the game reached the level or loaded the save it should.
-            "expect" => {
+            // `expectnot:` is the opposite: an error when it's that value, such
+            // as 0 for no unit selected.
+            "expect" | "expectnot" => {
                 let mut parts = value.split(',').map(|part| u32::from_str_radix(part, 16).unwrap_or(0));
                 let (at, wanted, mask) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(u32::MAX));
                 let found = cpu.r32(at) & mask;
-                if found != wanted & mask {
-                    println!("expect failed: {at:x} holds {found:#x}, not {wanted:#x}");
+                if (found == wanted & mask) != (name == "expect") {
+                    let not = if name == "expect" { "not " } else { "and shouldn't be " };
+                    println!("expect failed: {at:x} holds {found:#x}, {not}{wanted:#x}");
                     std::process::exit(3);
                 }
-                println!("expect {at:x} = {found:#x}: ok");
+                println!("{name} {at:x} = {found:#x}: ok");
             }
             // `changed:NAME,PERCENT`: ends the run with an error unless at
             // least PERCENT of the pixels differ from the `shot:NAME` taken
@@ -389,15 +427,20 @@ pub fn advance(cpu: &mut Cpu) {
                 gamepad::set_axis(cpu, axis, 0.0);
             }
             "pad" => {
-                let button = match value {
-                    "east" => gamepad::BUTTON_EAST,
-                    "start" => gamepad::BUTTON_START,
-                    _ => gamepad::BUTTON_SOUTH,
-                };
+                let button = gamepad::button_named(value).unwrap_or(gamepad::BUTTON_SOUTH);
                 println!("pad {value} at {:?}", cpu.host.pointer);
                 gamepad::set_button(cpu, button, true);
                 gamepad::set_button(cpu, button, false);
             }
+            // A controller button held as long as a player holds it:
+            // `paddown:up wait:1 padup:up`, with the names `pad:` takes.
+            "paddown" | "padup" => match gamepad::button_named(value) {
+                Some(button) => {
+                    cpu.host.scroll.button(button, name == "paddown");
+                    gamepad::set_button(cpu, button, name == "paddown");
+                }
+                None => println!("{name}: no controller button {value:?}"),
+            },
             // Presses one of the port's hotkeys, by its name in `host/hotkeys.rs`.
             "hotkey" => crate::host::video::script_hotkey(cpu, value),
             "audio" => {

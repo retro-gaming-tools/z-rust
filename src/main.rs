@@ -21,7 +21,7 @@ static GAME: loader::Game = loader::Game {
     switches: &[],
     renderers: &[],
     languages: &[],
-    mods: &[],
+    mods: &[("arrow_scroll", "Scroll with arrows / D-pad", true, false)],
     modules: MODULES,
     tables: TABLES,
     icon: include_bytes!("../icon.rgba"),

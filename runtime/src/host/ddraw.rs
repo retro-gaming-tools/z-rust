@@ -395,29 +395,44 @@ pub fn frame_for_window(cpu: &mut Cpu) -> Option<(*const u8, u32)> {
     Some((cpu.host.draw.converted.as_ptr() as *const u8, surface.width * 2))
 }
 
-/// While a Windows game plays a video (a `.JV` file is open, as in Z) between
-/// black bars, the height of the bars in this frame (`u32::MAX` when it's all
-/// black), so the window can show the rows between them as large as they fit,
-/// keeping their shape. A dark frame shows taller bars, so the caller keeps
-/// the smallest seen while the video plays.
+/// Rows of a `.JV` video's picture on the screen: Z's files are 320x200 (the
+/// header after the copyright text), and its player doubles them to 640x400.
+const VIDEO_ROWS: u32 = 400;
+
+/// While a Windows game plays a video (a `.JV` file is open, as in Z), the
+/// height of the black bars the player leaves above and below the video's
+/// 640x400 picture, so the window can show the picture as large as it fits,
+/// keeping its shape. Always the same, not measured from the frames: many of
+/// Z's scenes have black bars of their own, and a measured crop zoomed in on
+/// a video's dark first scene and out again at the next one (user,
+/// 2026-12-16). Those bars of the video's own stay, as in the original.
+///
+/// Z's pictures between the videos (YOU WON, the level's name while it
+/// loads) are 640x400 between the same bars, so they get the same crop, and
+/// keep the videos' size (user, 2026-12-16). They aren't marked as such in
+/// the game, so a frame counts as one when both bars are wholly black and the
+/// picture between them isn't: the missions' control bar fills the bottom
+/// rows, and the title and menus fill the screen.
 pub fn video_bar(cpu: &Cpu) -> Option<u32> {
     if cpu.host.timers.dos || cpu.host.draw.window_picture.is_some() {
         return None;
     }
-    let playing = cpu.host.files.values().any(|open| open.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jv")));
-    if !playing {
+    let surface = cpu.host.draw.surfaces.get(&cpu.host.draw.primary)?;
+    if surface.bytes != 1 || surface.width == 0 || surface.height <= VIDEO_ROWS {
         return None;
     }
-    let surface = cpu.host.draw.surfaces.get(&cpu.host.draw.primary)?;
-    if surface.bytes != 1 || surface.width == 0 {
-        return None;
+    let bar = (surface.height - VIDEO_ROWS) / 2;
+    let playing = cpu.host.files.values().any(|open| open.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jv")));
+    if playing {
+        return Some(bar);
     }
     let colors = shown_colors(cpu);
-    let black = |y: u32| cpu.bytes(surface.pixels + y * surface.width, surface.width).iter().all(|&i| colors[i as usize] == [0, 0, 0]);
-    let Some(top) = (0..surface.height / 2).find(|&y| !black(y)) else { return Some(u32::MAX) };
-    let bottom = (surface.height / 2..surface.height).rev().find(|&y| !black(y)).unwrap_or(surface.height / 2);
-    // Bars of the same height above and below, as a video's are.
-    Some(top.min(surface.height - 1 - bottom))
+    let black = |rows: std::ops::Range<u32>| {
+        let length = (rows.end - rows.start) * surface.width;
+        cpu.bytes(surface.pixels + rows.start * surface.width, length).iter().all(|&i| colors[i as usize] == [0, 0, 0])
+    };
+    let bars_black = black(0..bar) && black(surface.height - bar..surface.height);
+    (bars_black && !black(bar..surface.height - bar)).then_some(bar)
 }
 
 /// The palette on screen: the one set on the primary surface, or grey steps
@@ -637,5 +652,71 @@ pub fn find(name: &str) -> Option<GuestFn> {
             cpu.w32(out, at);
             DD_OK
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIXELS: u32 = 0x10_0000;
+
+    /// A 640x480 8-bit primary surface, its rows filled with grey from
+    /// `top` to `bottom` and black elsewhere (no palette set: index 0 is black).
+    fn frame(cpu: &mut Cpu, top: u32, bottom: u32) {
+        cpu.host.draw.primary = 1;
+        cpu.host.draw.surfaces.insert(1, Surface { width: 640, height: 480, pixels: PIXELS, bytes: 1, ..Default::default() });
+        for y in 0..480 {
+            let index = if (top..bottom).contains(&y) { 200 } else { 0 };
+            for x in 0..640 {
+                cpu.w8(PIXELS + y * 640 + x, index);
+            }
+        }
+    }
+
+    fn open_video(cpu: &mut Cpu) {
+        let file = super::super::FileData::Memory(std::io::Cursor::new(Vec::new()));
+        cpu.host.files.insert(7, super::super::OpenFile { file, path: "CUTS/E_DWINT2.JV".into() });
+    }
+
+    #[test]
+    fn a_video_is_cropped_to_its_640x400_picture_whatever_a_frame_shows() {
+        let mut cpu = crate::cpu::test_cpu();
+        open_video(&mut cpu);
+        // A scene with black bars of its own, a frame reaching the screen's
+        // edges, an all-black frame and a full picture: always the same 40 rows.
+        for (top, bottom) in [(100, 380), (0, 480), (0, 0), (40, 440)] {
+            frame(&mut cpu, top, bottom);
+            assert_eq!(video_bar(&cpu), Some(40), "picture rows {top} to {bottom}");
+        }
+    }
+
+    #[test]
+    fn a_picture_between_the_videos_bars_gets_their_crop() {
+        // YOU WON and the level's name: 640x400 between 40 black rows.
+        let mut cpu = crate::cpu::test_cpu();
+        frame(&mut cpu, 40, 440);
+        assert_eq!(video_bar(&cpu), Some(40));
+        // A dark picture, black near its own edges, still counts.
+        frame(&mut cpu, 100, 380);
+        assert_eq!(video_bar(&cpu), Some(40));
+    }
+
+    #[test]
+    fn missions_menus_and_black_frames_keep_the_whole_screen() {
+        let mut cpu = crate::cpu::test_cpu();
+        // The title or a menu, filling the screen.
+        frame(&mut cpu, 0, 480);
+        assert_eq!(video_bar(&cpu), None);
+        // A mission scrolled to the map's black top edge: the control bar
+        // still fills the bottom rows.
+        frame(&mut cpu, 60, 480);
+        assert_eq!(video_bar(&cpu), None);
+        // A picture reaching into one bar.
+        frame(&mut cpu, 20, 440);
+        assert_eq!(video_bar(&cpu), None);
+        // An all-black frame, as between screens.
+        frame(&mut cpu, 0, 0);
+        assert_eq!(video_bar(&cpu), None);
     }
 }

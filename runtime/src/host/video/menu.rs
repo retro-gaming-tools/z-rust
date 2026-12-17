@@ -9,8 +9,8 @@
 //!
 //! It opens by itself where the game waits for a command, such as Z's title
 //! picture, and anywhere with a tap of Alt or the controller's Back button.
-//! Left and right go along the bar, up and down along a list, as do the d-pad
-//! and the mouse; Enter, Space, A or a click picks; Escape, B or the right
+//! Left and right go along the bar, up and down along a list, as do the d-pad,
+//! the sticks and the mouse; Enter, Space, A or a click picks; Escape, B or the right
 //! mouse button closes a list, and the menu at the top. Like the question in
 //! `dialog`, it runs its own loop, answers on release, and only to presses
 //! made while it was open.
@@ -398,12 +398,14 @@ pub(super) fn run(cpu: &mut Cpu, _title: &str, items: &[Item]) -> Option<u32> {
     let mut open: Open = Vec::new();
     choose_on_bar(items, &mut open, start);
     let (mut keys, mut mouse, mut pad): (Vec<u32>, u32, u32) = (Vec::new(), 0, 0);
+    let mut sticks = gamepad::StickSteps::default();
     let mut later: Vec<Event> = Vec::new();
     let mut pressed: Option<Spot> = None;
     let picked = 'menu: loop {
         let mut event = Event([0; 128]);
         while unsafe { (video.poll_event)(&mut event) } {
             video.convert(&mut event);
+            note_held(cpu, &event);
             let mut press = None;
             // Moves along the bar or a list, by key or d-pad.
             let mut go = |open: &mut Open, (across, down): (i32, i32)| {
@@ -535,7 +537,16 @@ pub(super) fn run(cpu: &mut Cpu, _title: &str, items: &[Item]) -> Option<u32> {
                         _ => {}
                     }
                 }
-                EVENT_GAMEPAD_REMOVED => later.push(Event(event.0)),
+                EVENT_GAMEPAD_AXIS => {
+                    let value = i16::from_le_bytes([event.0[24], event.0[25]]) as f32 / i16::MAX as f32;
+                    if let Some(way) = gamepad::menu_axis(cpu, &mut sticks, event.0[20], value) {
+                        go(&mut open, way);
+                    }
+                }
+                EVENT_GAMEPAD_REMOVED => {
+                    sticks = Default::default();
+                    later.push(Event(event.0));
+                }
                 _ => {}
             }
             match press {

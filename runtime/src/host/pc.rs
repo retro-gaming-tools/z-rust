@@ -13,7 +13,83 @@
 
 use crate::cpu::Cpu;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
+
+// The watchdog. A DOS program that stops answering (the picture stays as it
+// was, keys do nothing) gives no hint in the log, which can't tell the game's
+// own loop from a call that never returns. The program's thread stamps the time
+// at each of its safe points and says which part of the runtime it is in; a
+// thread of its own reads both once a second and writes a line to the log when
+// the stamp is old.
+
+/// Where the program's thread is: an index into `PHASES`.
+static PHASE: AtomicU8 = AtomicU8::new(0);
+/// When the thread last reached a safe point or changed phase, in milliseconds
+/// after `START`.
+static LAST_SAFE_POINT: AtomicU64 = AtomicU64::new(0);
+static START: OnceLock<Instant> = OnceLock::new();
+static WATCHING: Once = Once::new();
+
+const PHASE_GAME: u8 = 0;
+const PHASE_VIDEO: u8 = 1;
+const PHASE_AUDIO: u8 = 2;
+const PHASE_SCRIPT: u8 = 3;
+const PHASE_MOUSE: u8 = 4;
+const PHASE_KEYBOARD: u8 = 5;
+const PHASE_TIMER: u8 = 6;
+const PHASES: [&str; 7] = [
+    "the game's own code (a loop that never jumps back, or a call that doesn't return)",
+    "the picture and window events (showing a frame, or waiting for the display)",
+    "the sound mixer",
+    "the script's steps",
+    "the mouse handler",
+    "the game's keyboard handler",
+    "the game's timer handler",
+];
+/// How long without a safe point before the first line, and the later ones that
+/// say it still goes on, in seconds.
+const STALL_REPORTS: [u64; 3] = [5, 20, 60];
+
+fn enter(phase: u8) {
+    let start = START.get_or_init(Instant::now);
+    PHASE.store(phase, Ordering::Relaxed);
+    LAST_SAFE_POINT.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+}
+
+/// The line to write when the thread has been out of reach for `quiet_ms`, if
+/// one is due: `reported` counts the lines written for this stall so far.
+fn stall_line(quiet_ms: u64, phase: u8, reported: &mut usize) -> Option<String> {
+    let seconds = quiet_ms / 1000;
+    if *reported >= STALL_REPORTS.len() || seconds < STALL_REPORTS[*reported] {
+        return None;
+    }
+    *reported += 1;
+    let place = PHASES.get(phase as usize).copied().unwrap_or("somewhere unknown");
+    Some(format!("watchdog: the game hasn't reached a safe point for {seconds} s; it is in {place}"))
+}
+
+fn watch() {
+    WATCHING.call_once(|| {
+        std::thread::spawn(|| {
+            let mut reported = 0;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let Some(start) = START.get() else { continue };
+                let quiet = (start.elapsed().as_millis() as u64).saturating_sub(LAST_SAFE_POINT.load(Ordering::Relaxed));
+                if let Some(line) = stall_line(quiet, PHASE.load(Ordering::Relaxed), &mut reported) {
+                    println!("{line}");
+                    crate::runlog::line(&line);
+                } else if reported > 0 && quiet < 1000 {
+                    reported = 0;
+                    println!("watchdog: the game runs again");
+                    crate::runlog::line("watchdog: the game runs again");
+                }
+            }
+        });
+    });
+}
 
 /// The timer chip's clock.
 const PIT_HZ: f64 = 1_193_182.0;
@@ -142,6 +218,7 @@ fn call_handler(cpu: &mut Cpu, vector: u8) -> bool {
     if offset == 0 {
         return false;
     }
+    enter(if vector == KEYBOARD_VECTOR { PHASE_KEYBOARD } else { PHASE_TIMER });
     let saved = super::timers::Registers::of(cpu);
     let flags = cpu.flags();
     cpu.push(flags);
@@ -164,15 +241,23 @@ pub fn service(cpu: &mut Cpu) {
         return;
     }
     cpu.host.pc.in_interrupt = true;
+    watch();
+    enter(PHASE_VIDEO);
     super::video::pump(cpu);
+    enter(PHASE_AUDIO);
     super::audio::pump(cpu);
     // A DOS program has no message loop, so the script's steps run here.
+    enter(PHASE_SCRIPT);
     super::script::advance(cpu);
+    // Nor does anything else move the pointer for a controller's sticks.
+    super::gamepad::advance(cpu);
     // With interrupts off (`cli`), the hardware's interrupts wait for `sti`.
     if cpu.interrupts_off {
         cpu.host.pc.in_interrupt = false;
+        enter(PHASE_GAME);
         return;
     }
+    enter(PHASE_MOUSE);
     super::mouse::service(cpu);
     let now = Instant::now();
 
@@ -206,4 +291,77 @@ pub fn service(cpu: &mut Cpu) {
         }
     }
     cpu.host.pc.in_interrupt = false;
+    enter(PHASE_GAME);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scan codes waiting for the DOS program after a controller button.
+    fn codes_of_button(dos: bool, name: &str) -> Vec<u8> {
+        use crate::host::gamepad;
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.timers.dos = dos;
+        let button = gamepad::button_named(name).unwrap();
+        gamepad::set_button(&mut cpu, button, true);
+        gamepad::set_button(&mut cpu, button, false);
+        cpu.host.pc.keys.iter().map(|(code, _)| *code).collect()
+    }
+
+    #[test]
+    fn the_sticks_move_a_dos_programs_pointer() {
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.timers.dos = true;
+        cpu.host.pointer = (320, 240);
+        // Left stick right, right stick up.
+        crate::host::gamepad::set_axis(&mut cpu, 0, 1.0);
+        crate::host::gamepad::set_axis(&mut cpu, 3, -1.0);
+        std::thread::sleep(Duration::from_millis(60));
+        service(&mut cpu);
+        let (x, y) = cpu.host.pointer;
+        assert!(x > 320 && y < 240, "the pointer is at {x},{y}");
+    }
+
+    #[test]
+    fn start_and_the_d_pad_reach_a_dos_programs_keyboard() {
+        assert_eq!(codes_of_button(true, "start"), [0x01, 0x81]);
+        assert_eq!(codes_of_button(true, "up"), [0xe0, 0x48, 0xe0, 0xc8]);
+        assert_eq!(codes_of_button(true, "down"), [0xe0, 0x50, 0xe0, 0xd0]);
+        assert_eq!(codes_of_button(true, "left"), [0xe0, 0x4b, 0xe0, 0xcb]);
+        assert_eq!(codes_of_button(true, "right"), [0xe0, 0x4d, 0xe0, 0xcd]);
+        // The click buttons are the mouse's, and a Windows program gets messages.
+        assert_eq!(codes_of_button(true, "south"), []);
+        assert_eq!(codes_of_button(false, "start"), []);
+    }
+
+    #[test]
+    fn the_watchdog_stays_quiet_until_a_safe_point_is_long_missed() {
+        let mut reported = 0;
+        assert_eq!(stall_line(0, PHASE_GAME, &mut reported), None);
+        assert_eq!(stall_line(4_999, PHASE_GAME, &mut reported), None);
+        assert_eq!(reported, 0);
+    }
+
+    #[test]
+    fn the_watchdog_says_where_the_thread_is_and_repeats_only_at_longer_stalls() {
+        let mut reported = 0;
+        let first = stall_line(5_200, PHASE_VIDEO, &mut reported).expect("a line at 5 s");
+        assert!(first.contains("5 s") && first.contains("picture"), "{first}");
+        // The same stall isn't reported again until the next step.
+        assert_eq!(stall_line(6_000, PHASE_VIDEO, &mut reported), None);
+        let second = stall_line(20_400, PHASE_KEYBOARD, &mut reported).expect("a line at 20 s");
+        assert!(second.contains("20 s") && second.contains("keyboard"), "{second}");
+        assert!(stall_line(61_000, PHASE_TIMER, &mut reported).is_some());
+        // After the last step it stays quiet however long the stall goes on.
+        assert_eq!(stall_line(600_000, PHASE_TIMER, &mut reported), None);
+    }
+
+    #[test]
+    fn every_phase_has_a_name_and_an_unknown_one_doesnt_panic() {
+        assert_eq!(PHASES.len(), PHASE_TIMER as usize + 1);
+        let mut reported = 0;
+        let line = stall_line(5_000, 200, &mut reported).unwrap();
+        assert!(line.contains("somewhere unknown"), "{line}");
+    }
 }

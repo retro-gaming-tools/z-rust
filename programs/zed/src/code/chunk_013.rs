@@ -2,6 +2,59 @@
 use recomp_runtime::Cpu;
 use super::*;
 
+pub fn f_01087c1d(cpu: &mut Cpu) {
+ if cpu.profiling { cpu.hit(0x1087c1d); }
+ let mut pc: u32 = 0x1087c1d;
+ loop { match pc {
+ 0x1087c1d => {
+  { cpu.pushad(); }
+  { let v: u32 = cpu.eax; cpu.ebx = v; }
+  pc = 0x1087c20; continue;
+ }
+ 0x1087c20 => {
+  { let v: u32 = 0xffffffffu32; cpu.esi = v; }
+  { let v: u8 = 0x0u8; cpu.eax = (cpu.eax & 0xffffff00) | v as u32; }
+  { let v = cpu.esi; cpu.push(v); }
+  { let v = cpu.eax; cpu.push(v); }
+  { let v = cpu.ebx; cpu.push(v); }
+  cpu.push(0x1087c2f); f_01087f84(cpu); if cpu.returned_to != 0x1087c2f { return; }
+  { let v: u32 = cpu.pop(); cpu.ebx = v; }
+  { let v: u32 = cpu.pop(); cpu.eax = v; }
+  { let v: u32 = cpu.pop(); cpu.esi = v; }
+  if cpu.cf { pc = 0x1087c45; continue; }
+  pc = 0x1087c34; continue;
+ }
+ 0x1087c34 => {
+  { let v: u8 = 0x2u8; cpu.eax = (cpu.eax & 0xffffff00) | v as u32; }
+  { let v = cpu.esi; cpu.push(v); }
+  { let v = cpu.eax; cpu.push(v); }
+  { let v = cpu.ebx; cpu.push(v); }
+  cpu.push(0x1087c3e); f_01087f84(cpu); if cpu.returned_to != 0x1087c3e { return; }
+  { let v: u32 = cpu.pop(); cpu.ebx = v; }
+  { let v: u32 = cpu.pop(); cpu.eax = v; }
+  { let v: u32 = cpu.pop(); cpu.esi = v; }
+  if cpu.cf { pc = 0x1087c45; continue; }
+  pc = 0x1087c43; continue;
+ }
+ 0x1087c43 => {
+  { cpu.popad(); }
+  cpu.returned_to = cpu.r32(cpu.esp); cpu.esp = cpu.esp.wrapping_add(4);  return;
+ }
+ 0x1087c45 => {
+  { cpu.pushad(); }
+  { let v: u32 = cpu.r32(0x11eb128u32); cpu.esi = v; }
+  { let v: u8 = 0x3u8; cpu.w8(0x11u32.wrapping_add(cpu.esi), v); }
+  { let v: u32 = cpu.esi; cpu.eax = v; }
+  cpu.push(0x1087c57); f_0108a681(cpu); if cpu.returned_to != 0x1087c57 { return; }
+  { let v: u32 = cpu.eax; cpu.ebp = v; }
+  { let v: u32 = cpu.r32(0xcu32.wrapping_add(cpu.esi)); cpu.esi = v; }
+  cpu.push(0x1087c61); f_0108834c(cpu); if cpu.returned_to != 0x1087c61 { return; }
+  { cpu.popad(); }
+  cpu.poll(); pc = 0x1087c20; continue;
+ }
+ _ => { cpu.call(pc); return; }
+ } }
+}
 pub fn f_01087c64(cpu: &mut Cpu) { if cpu.profiling { cpu.hit(0x1087c64); } r_01087c64(cpu, 0x1087c64); }
 pub fn f_01087d74(cpu: &mut Cpu) { if cpu.profiling { cpu.hit(0x1087d74); } r_01087c64(cpu, 0x1087d74); }
 pub fn f_01087d80(cpu: &mut Cpu) { if cpu.profiling { cpu.hit(0x1087d80); } r_01087c64(cpu, 0x1087d80); }

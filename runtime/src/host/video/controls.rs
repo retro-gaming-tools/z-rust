@@ -64,6 +64,7 @@ pub struct Panel {
     keys: Vec<u32>,
     mouse: u32,
     pad: u32,
+    sticks: gamepad::StickSteps,
     pressed_row: Option<usize>,
     /// Releases of what was held when the panel opened, for the game.
     later: Vec<Event>,
@@ -245,16 +246,21 @@ impl Video {
                         self.color(menu::FACE);
                         self.fill(button);
                         self.raised(button);
+                        let text_x = rect[0] + 2.0 * GLYPH;
                         if chosen {
-                            // The focused button: a black frame and a dotted
-                            // line inside, as Windows drew it.
+                            // The focused button: a black frame, and its words
+                            // lit in blue inside the edges, like the other
+                            // rows' labels (a line under the words, as
+                            // Windows' dotted focus mark, cut through them).
                             self.color(DARK);
                             outline(self, button);
                             self.color(HIGHLIGHT);
-                            self.fill([button[0] + 4.0, button[1] + button[3] - 4.0, width - 8.0, 1.0]);
+                            self.fill([text_x - 3.0, button[1] + 3.0, text_width(&row.label) + 6.0, button[3] - 6.0]);
+                            self.color(LIGHT);
+                        } else {
+                            self.color(ink);
                         }
-                        self.color(ink);
-                        self.text(rect[0] + 2.0 * GLYPH, text_y, &row.label);
+                        self.text(text_x, text_y, &row.label);
                     }
                     Kind::Check(ticked) => {
                         let tick_box = [rect[0] + 2.0, small_top, small, small];
@@ -360,6 +366,7 @@ pub fn step(cpu: &mut Cpu, view: &View, panel: &mut Panel) -> Vec<Action> {
     let mut event = Event([0; 128]);
     while unsafe { (video.poll_event)(&mut event) } {
         video.convert(&mut event);
+        note_held(cpu, &event);
         match event.u32_at(0) {
             EVENT_QUIT => std::process::exit(0),
             EVENT_GAMEPAD_ADDED => unsafe {
@@ -451,7 +458,18 @@ pub fn step(cpu: &mut Cpu, view: &View, panel: &mut Panel) -> Vec<Action> {
                     _ => {}
                 }
             }
-            EVENT_GAMEPAD_REMOVED => panel.later.push(Event(event.0)),
+            EVENT_GAMEPAD_AXIS => {
+                let value = i16::from_le_bytes([event.0[24], event.0[25]]) as f32 / i16::MAX as f32;
+                match gamepad::menu_axis(cpu, &mut panel.sticks, event.0[20], value) {
+                    Some((0, down)) => panel.selected = next_row(view, panel.selected, down),
+                    Some((across, _)) if sideways(panel.selected) => actions.push(Action::Step(panel.selected, across)),
+                    _ => {}
+                }
+            }
+            EVENT_GAMEPAD_REMOVED => {
+                panel.sticks = Default::default();
+                panel.later.push(Event(event.0));
+            }
             _ => {}
         }
     }

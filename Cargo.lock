@@ -93,12 +93,22 @@ name = "recomp-disc"
 version = "0.1.0"
 
 [[package]]
+name = "recomp-host"
+version = "0.1.0"
+
+[[package]]
+name = "recomp-hud"
+version = "0.1.0"
+
+[[package]]
 name = "recomp-runtime"
 version = "0.1.0"
 dependencies = [
  "lewton",
  "libc",
  "recomp-disc",
+ "recomp-host",
+ "recomp-hud",
  "rustysynth",
  "sha2",
 ]
@@ -155,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "z-rust"
-version = "0.71.0-beta"
+version = "0.8.0-beta"
 dependencies = [
  "recomp-runtime",
  "z-code-winz",

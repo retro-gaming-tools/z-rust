@@ -369,15 +369,20 @@ fn image_program(game: &Game, image: &std::path::Path) -> Result<(&'static [Modu
 /// stays in use, with its saves.
 pub(crate) fn unpack_target(game: &Game, image: &std::path::Path) -> std::path::PathBuf {
     let base = host::launcher::files_folder().unwrap_or_default();
-    let first = programs(game)[0][0].file;
-    let ending = match image_program(game, image) {
-        Ok((program, _)) if program[0].file != first => {
-            let name = program[0].file.rsplit('/').next().unwrap_or_default();
+    let ending = image_program(game, image).map_or(String::new(), |(program, _)| program_ending(game, program));
+    disc_target(&base, &ending, |folder| holds_image_version(game, &folder.display().to_string(), image))
+}
+
+/// The ending of the folders a program's copies go to: none for the first
+/// program, its name for any other (`-zed`).
+fn program_ending(game: &Game, program: &[Module]) -> String {
+    match program.first() {
+        Some(module) if programs(game).first().and_then(|first| first.first()).is_some_and(|first| first.file != module.file) => {
+            let name = module.file.rsplit('/').next().unwrap_or_default();
             format!("-{}", name.split('.').next().unwrap_or_default().to_lowercase())
         }
         _ => String::new(),
-    };
-    disc_target(&base, &ending, |folder| holds_image_version(game, &folder.display().to_string(), image))
+    }
 }
 
 /// `unpack_target`'s choice under `base`, for a disc whose folders end in
@@ -396,13 +401,45 @@ fn disc_target(base: &std::path::Path, ending: &str, holds: impl Fn(&std::path::
 }
 
 /// Where a copy of a read-only game folder goes under `base`, and whether it's
-/// there already: the port's own folder, or a `game` that `holds` the game.
-fn game_copy(base: &std::path::Path, holds: impl Fn(&std::path::Path) -> bool) -> (std::path::PathBuf, bool) {
-    let own = base.join(own_folder_name());
-    match [own.clone(), base.join(PLAIN_FOLDER)].into_iter().find(|folder| holds(folder)) {
-        Some(copy) => (copy, true),
-        None => (own, false),
+/// there already: a folder that `holds` this game, else a free one as for a
+/// disc (`disc_target`), so a copy of another release stays with its saves.
+/// Earlier builds put every copy in the port's own folder or `game`, with no
+/// ending.
+fn game_copy(base: &std::path::Path, ending: &str, holds: impl Fn(&std::path::Path) -> bool) -> (std::path::PathBuf, bool) {
+    let earlier = [base.join(own_folder_name()), base.join(PLAIN_FOLDER)];
+    if let Some(copy) = earlier.into_iter().find(|folder| folder.exists() && holds(folder)) {
+        return (copy, true);
     }
+    let target = disc_target(base, ending, &holds);
+    let done = target.exists() && holds(&target);
+    (target, done)
+}
+
+/// Whether `copy` was made from the disc or folder whose `fingerprint` is
+/// `source` and whose files are `files`. A copy an earlier build made doesn't
+/// say: it counts when it holds every file by name and size, but for the files
+/// the game writes, and is then marked as this source's.
+fn same_source(copy: &std::path::Path, source: &str, files: &[(String, u64)]) -> bool {
+    if let Some(answer) = host::disc::copied_from(copy, source) {
+        return answer;
+    }
+    let folder = copy.display().to_string();
+    let same = files.iter().all(|(path, size)| match find_file(&folder, path) {
+        None => false,
+        Some(found) => written_by_game(path) || std::fs::metadata(found).is_ok_and(|meta| meta.len() == *size),
+    });
+    if same {
+        host::disc::note_source(copy, source);
+    }
+    same
+}
+
+/// Files the game rewrites beside its own, so their sizes don't tell releases
+/// apart: saves (`SAVE0.Z`, `Z/SAVE0.Z95`), high scores (`HISCORE/HISC.DAT`)
+/// and settings (`OPTIONS.CFG`, `MDI.INI`).
+fn written_by_game(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_uppercase();
+    name.starts_with("SAVE") || name.starts_with("HISC") || name.ends_with(".CFG") || name.ends_with(".INI")
 }
 
 /// The drive behind a read-only folder that is a mounted CD or DVD, read like a disc image.
@@ -420,7 +457,11 @@ pub(crate) fn copy_read_only(game: &Game, folder: &str, progress: &mut dyn FnMut
         return Ok(folder.to_string());
     }
     let base = host::launcher::files_folder().unwrap_or_default();
-    let (target, done) = game_copy(&base, |copy| check_files(game, &copy.display().to_string()).is_ok());
+    // Only a copy of this folder's own release and language is used again.
+    let files = host::disc::folder_files(path);
+    let source = host::disc::fingerprint(files.iter().cloned());
+    let ending = program_ending(game, program_in(game, folder));
+    let (target, done) = game_copy(&base, &ending, |copy| check_files(game, &copy.display().to_string()).is_ok() && same_source(copy, &source, &files));
     let copy = target.display().to_string();
     if done {
         return Ok(copy);
@@ -513,9 +554,47 @@ pub(crate) fn disc_folder(game: &Game, place: &str, progress: &mut dyn FnMut(u64
     Ok(target)
 }
 
+/// Whether a folder is a copy of this disc image (see `same_source`).
 fn holds_disc_files(folder: &str, image: &std::path::Path) -> bool {
     let Ok(mut disc) = host::disc::open_disc(image) else { return false };
-    disc.files().iter().all(|entry| find_file(folder, &entry.path).is_some())
+    let files: Vec<(String, u64)> = disc.files().into_iter().map(|entry| (entry.path, entry.size)).collect();
+    let source = host::disc::fingerprint(files.iter().cloned());
+    same_source(std::path::Path::new(folder), &source, &files)
+}
+
+/// The folder the game runs in for what the player chose: that folder, or the
+/// copy of a disc image or a read-only folder, made here unless an earlier
+/// start made it. A mounted CD or DVD stands for its drive, and a folder that
+/// holds only a disc image for that image. The choice itself stays what the
+/// launcher saves (user, 2026-11-22, in Extreme Assault: the launcher forgot
+/// the image).
+pub(crate) fn playable_folder(game: &Game, chosen: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<String, String> {
+    let mut folder = chosen.to_string();
+    if let Some(drive) = disc_drive(std::path::Path::new(&folder)) {
+        folder = drive.display().to_string();
+    }
+    if std::path::Path::new(&folder).is_dir() && check_files(game, &folder).is_err() {
+        if let Some(image) = host::disc::image_in(std::path::Path::new(&folder)) {
+            folder = image.display().to_string();
+        }
+    }
+    if host::disc::is_image(std::path::Path::new(&folder)) {
+        let image = std::path::Path::new(&folder);
+        check_image(game, image).map_err(|problem| format!("{} can't use this disc image:\n{folder}\n\n{problem}.\n\n{} needs {}.", game.title, game.title, game.needs))?;
+        return disc_folder(game, &folder, progress).map(|unpacked| unpacked.display().to_string());
+    }
+    // A game on a disc, or anywhere else read-only.
+    if check_files(game, &folder).is_ok() {
+        return copy_read_only(game, &folder, progress);
+    }
+    Ok(folder)
+}
+
+/// The disc folder for an installed DOS copy, from the disc the player chose
+/// (or one unpacked before): a disc image or a mounted disc is unpacked first,
+/// unless an earlier start did it. The choice stays what's saved.
+pub(crate) fn playable_disc(game: &Game, chosen: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<std::path::PathBuf, String> {
+    disc_for(game, chosen).and_then(|place| disc_folder(game, &place, progress))
 }
 
 pub(crate) fn find_file(folder: &str, name: &str) -> Option<std::path::PathBuf> {
@@ -749,7 +828,9 @@ fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
         soundfont: arguments.iter().find_map(|argument| argument.strip_prefix("--soundfont=")).unwrap_or_default().to_string(),
         scale: scale.unwrap_or(DEFAULT_SCALE).clamp(1, 6),
         fullscreen: has("--fullscreen"),
-        vsync: !has("--vsync=off"),
+        // Off unless asked or saved (user, 2026-12-11, with the launcher's VSync row). Every
+        // earlier save wrote `vsync=1`, so those players keep On.
+        vsync: has("--vsync=on"),
         processor: has("--drawing=processor"),
         xdg: host::launcher::xdg_on(),
         skip_launcher: false,
@@ -803,45 +884,15 @@ pub fn run(game: &'static Game) {
         std::env::set_var("RECOMP_GLIDE", "cpu");
     }
     let command: &'static str = Box::leak(command_with_choices(game, &settings).into_boxed_str());
-    let Settings { mut folder, disc, soundfont, switches, mods, .. } = settings;
+    let Settings { folder, disc, soundfont, switches, mods, .. } = settings;
     host::midi::choose_bank(&soundfont);
-    // A mounted CD or DVD stands for its drive.
-    if let Some(drive) = disc_drive(std::path::Path::new(&folder)) {
-        folder = drive.display().to_string();
-    }
-    // A folder that holds only a disc image stands for that image.
-    if std::path::Path::new(&folder).is_dir() && check_files(game, &folder).is_err() {
-        if let Some(image) = host::disc::image_in(std::path::Path::new(&folder)) {
-            folder = image.display().to_string();
-        }
-    }
-    // A disc image given on the command line, with no launcher to unpack it.
-    if host::disc::is_image(std::path::Path::new(&folder)) {
-        if let Err(problem) = check_image(game, std::path::Path::new(&folder)) {
-            host::video::show_error(game.title, &format!("{} can't use this disc image:\n{folder}\n\n{problem}.\n\n{} needs {}.", game.title, game.title, game.needs));
-            std::process::exit(1);
-        }
-        let target = unpack_target(game, std::path::Path::new(&folder));
-        let unpacked = target.display().to_string();
-        if !holds_image_version(game, &unpacked, std::path::Path::new(&folder)) {
-            println!("unpacking {folder} into {unpacked}");
-            if let Err(text) = host::disc::unpack(std::path::Path::new(&folder), &target, &mut |_, _| {}) {
-                host::video::show_error(game.title, &text);
-                std::process::exit(1);
-            }
-        }
-        folder = unpacked;
-    }
-    // A game on a disc, or anywhere else read-only, with no launcher to copy it.
-    if check_files(game, &folder).is_ok() {
-        match copy_read_only(game, &folder, &mut |_, _| {}) {
-            Ok(copied) => folder = copied,
-            Err(problem) => {
-                host::video::show_error(game.title, &problem);
-                std::process::exit(1);
-            }
-        }
-    }
+    // The launcher unpacked or copied what was chosen already, and this finds that copy;
+    // with no launcher, it's done here.
+    let folder = playable_folder(game, &folder, &mut |_, _| {}).unwrap_or_else(|problem| {
+        crate::runlog::line(&problem);
+        host::video::show_error(game.title, &problem);
+        std::process::exit(1);
+    });
     crate::runlog::line(&format!("game folder: {folder}"));
     if let Err(text) = check_files(game, &folder) {
         crate::runlog::line(&text);
@@ -850,13 +901,7 @@ pub fn run(game: &'static Game) {
     }
     // An installed DOS copy runs with its disc as the CD drive.
     let disc = if installed_without_disc(game, &folder) {
-        let found = disc_for(game, &disc).and_then(|place| {
-            if host::disc::is_image(std::path::Path::new(&place)) {
-                println!("unpacking {place}, the disc of the installed copy");
-            }
-            disc_folder(game, &place, &mut |_, _| {})
-        });
-        match found {
+        match playable_disc(game, &disc, &mut |_, _| {}) {
             Ok(disc) => {
                 crate::runlog::line(&format!("disc folder: {}", disc.display()));
                 Some(disc)

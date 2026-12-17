@@ -2,6 +2,22 @@
 
 Newest first. Each version has a tag `v<version>`, and `./changes.sh <old> <new>` shows the full diff between two of them.
 
+## 0.8-beta (2026-12-17)
+
+- **Scroll the battlefield with the arrow keys or the controller's D-pad**, in both releases and also diagonally, at the speed of scrolling at the screen's edge. The launcher's new *Scroll with arrows / D-pad* row in the Main tab turns it off. While it's on, the Up and Down keys no longer page through the game's messages.
+- **The game's own keys on the controller**, in both releases, in a mission: Start opens the game's menu, X deselects a unit or selects the last one again, Y groups the units on screen, LB goes to the next unit under attack, a click of the left stick to your fort and a click of the right stick to the next robot. Outside a mission Start stays Escape.
+- **DOS release: the controller's sticks, Start button and D-pad work.** The sticks move the pointer, Start is Escape and the D-pad the arrow keys, as in the Windows release; until now the DOS game never got them.
+- **Windows release: the controller's sticks work in the menu bar and the option pages**, as the D-pad does.
+- **DOS release: the game no longer hangs now and then when the intro is skipped with Escape.** If a DOS game ever stops responding, `z-rust.log` now says where.
+- **Windows release: the videos keep one size from start to end**, and so do the screens between them (YOU WON, the level's name). Before, a video with a dark first scene started larger and then shrank.
+- **The launcher has tabs:** Main, Graphics, Sound, Hotkeys and Advanced, changed with LB and RB, Q and E, Page Up and Page Down, Ctrl+Tab or a click. *Skip launcher next time* and *Files kept* are on the Advanced tab, *Music bank* on the Sound tab.
+- **VSync is off by default now**, for a little less input delay, and has a row on the launcher's Graphics tab as well as F7. If you see tearing, turn it on. Settings saved by an earlier version keep what they had.
+- The launcher saves your choices when you quit it too, not only when you start the game, and a disc image you picked stays the chosen one.
+- Each release and language you start from a disc gets a folder of its own, so a French disc no longer starts a German copy, for example. Folders from earlier versions keep being used, with their saves.
+- The frame counter (F10) is new: the frame rate in large numbers, the average frame time and a graph of the last 60 frames, sharp at any window size.
+- Windows release: the chosen button in a dialog has its words lit in blue, where a line used to run through them.
+- `./regenerate.sh` works for this game. It takes one or more folders, finds each of the game's programs in them by SHA-256 (also inside a `Z.PAC` there, where the DOS discs keep the DOS program), checks every program it finds against its folder in `programs/`, and lists the other as not checked, so the Windows 95 folder or the DOS disc alone is enough. `./changes.sh` gives a line for each program instead of the translated code.
+
 ## 0.71-beta (2026-12-05)
 
 - **The French releases work,** both the Windows 95 disc (with the Expansion Kit) and the DOS disc, with French menus, texts and speech ([issue #4](https://github.com/retro-gaming-tools/z-rust/issues/4)).
