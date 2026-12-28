@@ -3,6 +3,7 @@
 use super::table;
 use crate::cpu::{Cpu, GuestFn};
 use crate::host::{FileData, OpenFile, Search};
+use recomp_host::file_dates::{self, Dates, Found};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -102,10 +103,15 @@ pub(crate) fn create_file(cpu: &mut Cpu, name: String, access: u32, disposition:
     match options.open(&path) {
         Ok(file) => {
             let handle = cpu.host.handle();
-            cpu.host.files.insert(handle, OpenFile { file: FileData::Disk(file), path });
+            let created = matches!(disposition, CREATE_NEW | CREATE_ALWAYS | TRUNCATE_EXISTING);
+            cpu.host.files.insert(handle, OpenFile { created, ..OpenFile::new(FileData::Disk(file), path) });
             handle
         }
-        Err(_) => {
+        Err(error) => {
+            // Not even room for the name: the game skips the save and says nothing.
+            if writing && disk_is_full(&error) {
+                report_failed_write(cpu, &path, true, &format!("couldn't make {}: {error}", path.display()));
+            }
             cpu.host.last_error = ERROR_FILE_NOT_FOUND;
             INVALID
         }
@@ -116,26 +122,134 @@ pub(crate) fn create_file(cpu: &mut Cpu, name: String, access: u32, disposition:
 pub(crate) fn read_file(cpu: &mut Cpu, handle: u32, at: u32, size: u32) -> u32 {
     cpu.touch(at, size);
     let target = cpu.bytes_mut(at, size) as *mut [u8];
-    cpu.host.files.get_mut(&handle).map_or(0, |open| {
-        let target = unsafe { &mut *target };
-        let mut total = 0;
-        while total < target.len() {
-            match open.file.read(&mut target[total..]) {
-                Ok(0) | Err(_) => break,
-                Ok(count) => total += count,
+    let Some(open) = cpu.host.files.get_mut(&handle) else { return 0 };
+    let position = open.file.stream_position().unwrap_or(u64::MAX);
+    let target = unsafe { &mut *target };
+    let mut total = 0;
+    while total < target.len() {
+        match open.file.read(&mut target[total..]) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => total += count,
+        }
+    }
+    cpu.note_file_step(crate::host::FileStep { seek: false, handle, position, asked: size, came: total as u32 });
+    total as u32
+}
+
+const ERROR_WRITE_FAULT: u32 = 29;
+pub(crate) const ERROR_DISK_FULL: u32 = 112;
+
+fn disk_is_full(error: &std::io::Error) -> bool {
+    // ENOSPC on Linux and macOS; ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL on Windows.
+    let full = if cfg!(unix) { [28, 28] } else { [39, 112] };
+    error.raw_os_error().is_some_and(|code| full.contains(&code))
+}
+
+/// Writes guest memory to an open file, for both programs: how many bytes the game is told
+/// went out, and the Windows error it is told if not all did. Until 2026-12-23 every write
+/// counted as done, so a full disk left a cut-off save in the list.
+///
+/// A file the game makes anew, such as a save, counts as written even when the disk is
+/// full. Z's save routines (`0x46e8d8`) turn the pointers in the game's tables into offsets
+/// before a write and back after it, and leave out the second part when the write fails, so
+/// an honest answer would crash the mission the player couldn't save. The rest of the file
+/// is skipped, `close_file` deletes it, and a note over the game tells the player.
+pub(crate) fn write_file(cpu: &mut Cpu, handle: u32, at: u32, size: u32) -> (u32, Option<u32>) {
+    let data = cpu.bytes(at, size).to_vec();
+    let Some(open) = cpu.host.files.get_mut(&handle) else {
+        // The console, for the C library's messages.
+        print!("{}", String::from_utf8_lossy(&data));
+        return (size, None);
+    };
+    if open.cut_off {
+        return (size, None);
+    }
+    // A script's `disk-full:` step stands for a disk with only so much room.
+    let room = cpu.host.script.disk_room.map_or(data.len(), |room| room.min(data.len()));
+    let mut total = 0;
+    let mut failure = None;
+    while total < data.len() {
+        if total == room {
+            failure = Some(ERROR_DISK_FULL);
+            break;
+        }
+        match open.file.write(&data[total..room]) {
+            Ok(0) => {
+                failure = Some(ERROR_DISK_FULL);
+                break;
+            }
+            Ok(count) => total += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                failure = Some(if disk_is_full(&error) { ERROR_DISK_FULL } else { ERROR_WRITE_FAULT });
+                break;
             }
         }
-        total as u32
-    })
+    }
+    if let Some(room) = cpu.host.script.disk_room.as_mut() {
+        *room -= total;
+    }
+    let Some(code) = failure else { return (size, None) };
+    open.cut_off = open.created;
+    let (path, created) = (open.path.clone(), open.created);
+    report_failed_write(cpu, &path, code == ERROR_DISK_FULL, &format!("{}: only {total} of {size} bytes written (error {code})", path.display()));
+    if created {
+        return (size, None);
+    }
+    cpu.host.last_error = code;
+    (total as u32, Some(code))
+}
+
+/// Closes a file, and deletes it if a write to it failed: the games would list a cut-off
+/// save, and load it without its end.
+pub(crate) fn close_file(cpu: &mut Cpu, handle: u32) {
+    let Some(open) = cpu.host.files.remove(&handle).filter(|open| open.cut_off) else { return };
+    let path = open.path.clone();
+    // Windows deletes no open file.
+    drop(open);
+    let line = match std::fs::remove_file(&path) {
+        Ok(()) => {
+            cpu.host.script.deleted.extend(path.file_name().map(|name| name.to_string_lossy().into_owned()));
+            format!("deleted {}, which was cut off", path.display())
+        }
+        Err(error) => format!("couldn't delete {}, which was cut off: {error}", path.display()),
+    };
+    eprintln!("{line}");
+    crate::runlog::line(&line);
+}
+
+/// Logs a failed write and tells the player.
+fn report_failed_write(cpu: &mut Cpu, path: &Path, full: bool, line: &str) {
+    // Also on stderr: the checks' runs have no log file.
+    eprintln!("{line}");
+    crate::runlog::line(line);
+    let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    super::show_note(cpu, &write_failure_note(&name, full));
+}
+
+/// What the player reads over the game when a file couldn't be written.
+fn write_failure_note(name: &str, full: bool) -> String {
+    if full { format!("Not saved: the disk is full ({name})") } else { format!("Not saved: can't write {name}") }
+}
+
+/// GetFileInformationByHandle: an open file's BY_HANDLE_FILE_INFORMATION.
+fn file_information(cpu: &mut Cpu, handle: u32, at: u32) -> u32 {
+    let (size, dates) = cpu.host.files.get(&handle).map_or_else(|| (0, Dates::now()), |open| (open.file.len(), Dates::at(&open.path)));
+    write_bytes(cpu, at, &file_dates::open_file_record(size, &dates));
+    1
+}
+
+fn write_bytes(cpu: &mut Cpu, at: u32, bytes: &[u8]) {
+    for (place, &byte) in bytes.iter().enumerate() {
+        cpu.w8(at + place as u32, byte);
+    }
 }
 
 /// Fills a WIN32_FIND_DATAA.
-fn write_find_data(cpu: &mut Cpu, at: u32, name: &str, directory: bool, size: u64) {
-    const FIND_DATA_SIZE: u32 = 320;
-    cpu.fill(at, FIND_DATA_SIZE, 0);
-    cpu.w32(at, if directory { 0x10 } else { 0x20 });
-    cpu.w32(at + 32, size as u32);
-    cpu.write_string(at + 44, name);
+fn write_find_data(cpu: &mut Cpu, at: u32, found: &Found) {
+    cpu.fill(at, Found::WINDOWS_SIZE, 0);
+    write_bytes(cpu, at, &found.windows_record());
+    cpu.write_string(at + Found::WINDOWS_NAME as u32, &found.name);
 }
 
 fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
@@ -153,23 +267,20 @@ fn find_first(cpu: &mut Cpu, pattern: String, data: u32) -> u32 {
     let (folder, mask) = text.rsplit_once('/').unwrap_or((".", &text));
     let directory = host_path(cpu, folder);
     let mask = if mask == "*.*" { "*" } else { mask };
-    let mut entries: Vec<(String, bool, u64)> = std::fs::read_dir(directory)
+    let mut entries: Vec<Found> = std::fs::read_dir(directory)
         .map(|list| {
             list.flatten()
                 .filter(|e| wildcard(mask.as_bytes(), e.file_name().to_string_lossy().as_bytes()))
-                .map(|e| {
-                    let meta = e.metadata().ok();
-                    (e.file_name().to_string_lossy().to_string(), meta.as_ref().is_some_and(|m| m.is_dir()), meta.map_or(0, |m| m.len()))
-                })
+                .filter_map(|e| Some(Found::new(e.file_name().to_string_lossy().to_string(), &e.metadata().ok()?)))
                 .collect()
         })
         .unwrap_or_default();
     entries.sort();
-    let Some((name, is_directory, size)) = entries.first().cloned() else {
+    let Some(found) = entries.first().cloned() else {
         cpu.host.last_error = ERROR_FILE_NOT_FOUND;
         return INVALID;
     };
-    write_find_data(cpu, data, &name, is_directory, size);
+    write_find_data(cpu, data, &found);
     let handle = cpu.host.handle();
     cpu.host.searches.insert(handle, Search { entries, position: 1 });
     handle
@@ -181,8 +292,8 @@ fn find_next(cpu: &mut Cpu, handle: u32, data: u32) -> u32 {
         search.entries.get(search.position - 1).cloned()
     });
     match next {
-        Some((name, directory, size)) => {
-            write_find_data(cpu, data, &name, directory, size);
+        Some(found) => {
+            write_find_data(cpu, data, &found);
             1
         }
         None => {
@@ -412,6 +523,7 @@ pub fn find(name: &str) -> Option<GuestFn> {
         "HeapAlloc" 3 |cpu| {
             let (flags, size) = (cpu.arg(1), cpu.arg(2));
             let block = cpu.allocate(size);
+            if block == 0 { return 0; }
             if flags & HEAP_ZERO_MEMORY != 0 { cpu.fill(block, size, 0); }
             block
         }
@@ -420,6 +532,8 @@ pub fn find(name: &str) -> Option<GuestFn> {
         "HeapReAlloc" 4 |cpu| {
             let (flags, old, size) = (cpu.arg(1), cpu.arg(2), cpu.arg(3));
             let block = cpu.allocate(size);
+            // As on Windows, a failed reallocation leaves the old block as it was.
+            if block == 0 { return 0; }
             let kept = cpu.block_size(old).min(size);
             if flags & HEAP_ZERO_MEMORY != 0 { cpu.fill(block, size, 0); }
             unsafe { std::ptr::copy(cpu.memory.add(old as usize), cpu.memory.add(block as usize), kept as usize) };
@@ -431,13 +545,18 @@ pub fn find(name: &str) -> Option<GuestFn> {
             if wanted != 0 {
                 wanted
             } else {
-                let at = cpu.host.virtual_next;
-                cpu.host.virtual_next = (at + size + 0xffff) & !0xffff;
-                at
+                cpu.allocate_virtual(size)
             }
         }
         "VirtualFree" 3 |_cpu| { 1 }
-        "GlobalAlloc" 2 |cpu| { let size = cpu.arg(1); let block = cpu.allocate(size); cpu.fill(block, size, 0); block }
+        "GlobalAlloc" 2 |cpu| {
+            let size = cpu.arg(1);
+            let block = cpu.allocate(size);
+            // Zeroing a refused request filled gigabytes past guest memory (Drakan's crash
+            // while loading).
+            if block != 0 { cpu.fill(block, size, 0); }
+            block
+        }
         "GlobalFree" 1 |cpu| { let block = cpu.arg(0); cpu.release(block); 0 }
 
         "TlsAlloc" 0 |cpu| { cpu.host.tls.push(0); cpu.host.tls.len() as u32 - 1 }
@@ -472,8 +591,8 @@ pub fn find(name: &str) -> Option<GuestFn> {
         "IsBadCodePtr" 1 |_cpu| { 0 }
         "Sleep" 1 |cpu| { super::sleep(cpu, std::time::Duration::from_millis(cpu.arg(0) as u64)); 0 }
         "Beep" 2 |_cpu| { 1 }
-        "ExitProcess" 1 |cpu| { println!("the game exited with code {}", cpu.arg(0)); std::process::exit(cpu.arg(0) as i32) }
-        "TerminateProcess" 2 |cpu| { println!("the game ended itself with code {}", cpu.arg(1)); std::process::exit(cpu.arg(1) as i32) }
+        "ExitProcess" 1 |cpu| { crate::runlog::say(&format!("the game exited with code {}", cpu.arg(0))); std::process::exit(cpu.arg(0) as i32) }
+        "TerminateProcess" 2 |cpu| { crate::runlog::say(&format!("the game ended itself with code {}", cpu.arg(1))); std::process::exit(cpu.arg(1) as i32) }
 
         "GetTickCount" 0 |cpu| { tick_count(cpu) }
         "GetLocalTime" 1 |cpu| { let at = cpu.arg(0); write_system_time(cpu, at, now()); 0 }
@@ -560,7 +679,7 @@ pub fn find(name: &str) -> Option<GuestFn> {
 
         "CreateFileA" 7 |cpu| { let name = cpu.string(cpu.arg(0)); let (access, disposition) = (cpu.arg(1), cpu.arg(4)); create_file(cpu, name, access, disposition) }
         "CreateFileW" 7 |cpu| { let name = cpu.wide_string(cpu.arg(0)); let (access, disposition) = (cpu.arg(1), cpu.arg(4)); create_file(cpu, name, access, disposition) }
-        "CloseHandle" 1 |cpu| { let handle = cpu.arg(0); cpu.host.files.remove(&handle); 1 }
+        "CloseHandle" 1 |cpu| { let handle = cpu.arg(0); close_file(cpu, handle); 1 }
         "ReadFile" 5 |cpu| {
             let (handle, at, size, done) = (cpu.arg(0), cpu.arg(1), cpu.arg(2), cpu.arg(3));
             let count = read_file(cpu, handle, at, size);
@@ -569,14 +688,9 @@ pub fn find(name: &str) -> Option<GuestFn> {
         }
         "WriteFile" 5 |cpu| {
             let (handle, at, size, done) = (cpu.arg(0), cpu.arg(1), cpu.arg(2), cpu.arg(3));
-            let data = cpu.bytes(at, size).to_vec();
-            if let Some(open) = cpu.host.files.get_mut(&handle) {
-                let _ = open.file.write_all(&data);
-            } else {
-                print!("{}", String::from_utf8_lossy(&data));
-            }
-            if done != 0 { cpu.w32(done, size); }
-            1
+            let (count, failure) = write_file(cpu, handle, at, size);
+            if done != 0 { cpu.w32(done, count); }
+            u32::from(failure.is_none())
         }
         "SetFilePointer" 4 |cpu| {
             let (handle, distance, method) = (cpu.arg(0), cpu.arg(1) as i32 as i64, cpu.arg(3));
@@ -585,7 +699,11 @@ pub fn find(name: &str) -> Option<GuestFn> {
                 1 => SeekFrom::Current(distance),
                 _ => SeekFrom::End(distance),
             };
-            cpu.host.files.get_mut(&handle).and_then(|open| open.file.seek(target).ok()).map_or(INVALID, |at| at as u32)
+            let reached = cpu.host.files.get_mut(&handle).and_then(|open| open.file.seek(target).ok());
+            if let Some(position) = reached {
+                cpu.note_file_step(crate::host::FileStep { seek: true, handle, position, asked: 0, came: 0 });
+            }
+            reached.map_or(INVALID, |at| at as u32)
         }
         "GetFileSize" 2 |cpu| {
             let (handle, high) = (cpu.arg(0), cpu.arg(1));
@@ -594,12 +712,7 @@ pub fn find(name: &str) -> Option<GuestFn> {
         }
         "GetFileInformationByHandle" 2 |cpu| {
             let (handle, at) = (cpu.arg(0), cpu.arg(1));
-            let size = cpu.host.files.get(&handle).map_or(0, |open| open.file.len());
-            cpu.fill(at, 52, 0);
-            cpu.w32(at, 0x20);
-            cpu.w32(at + 32, (size >> 32) as u32);
-            cpu.w32(at + 36, size as u32);
-            1
+            file_information(cpu, handle, at)
         }
         "FlushFileBuffers" 1 |_cpu| { 1 }
         "SetEndOfFile" 1 |cpu| {
@@ -654,7 +767,7 @@ pub fn find(name: &str) -> Option<GuestFn> {
             full.len() as u32
         }
         // The 16-bit style file calls, which old code kept using on handles from OpenFile.
-        "_lclose" 1 |cpu| { let handle = cpu.arg(0); cpu.host.files.remove(&handle); 0 }
+        "_lclose" 1 |cpu| { let handle = cpu.arg(0); close_file(cpu, handle); 0 }
         "_llseek" 3 |cpu| {
             let (handle, distance, method) = (cpu.arg(0), cpu.arg(1) as i32 as i64, cpu.arg(2));
             let target = match method {
@@ -674,6 +787,8 @@ pub fn find(name: &str) -> Option<GuestFn> {
         "GlobalReAlloc" 3 |cpu| {
             let (old, size) = (cpu.arg(0), cpu.arg(1));
             let block = cpu.allocate(size);
+            // As on Windows, a failed reallocation leaves the old block as it was.
+            if block == 0 { return 0; }
             cpu.fill(block, size, 0);
             if old != 0 {
                 let kept = cpu.block_size(old).min(size);
@@ -731,9 +846,141 @@ pub fn find(name: &str) -> Option<GuestFn> {
         "GetDiskFreeSpaceA" 5 |cpu| {
             let values = [cpu.arg(1), cpu.arg(2), cpu.arg(3), cpu.arg(4)];
             for (at, value) in values.into_iter().zip([8, 512, 1 << 18, 1 << 19]) {
-                cpu.w32(at, value);
+                if at != 0 { cpu.w32(at, value); }
             }
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    const DATA: u32 = 0x10_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const CREATE_ALWAYS: u32 = 2;
+    const OPEN_EXISTING: u32 = 3;
+
+    /// A game folder with a save in it, removed again by the caller.
+    fn folder(name: &str) -> (Cpu, PathBuf, PathBuf) {
+        let folder = std::env::temp_dir().join(format!("recomp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let save = folder.join("SAVE0.Z95");
+        std::fs::write(&save, b"an older save").unwrap();
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.folder = folder.clone();
+        (cpu, folder, save)
+    }
+
+    fn open(cpu: &mut Cpu, disposition: u32) -> u32 {
+        let handle = create_file(cpu, "SAVE0.Z95".to_string(), GENERIC_WRITE, disposition);
+        assert_ne!(handle, INVALID);
+        handle
+    }
+
+    #[test]
+    fn a_write_is_counted_and_lands_in_the_file() {
+        let (mut cpu, folder, save) = folder("write");
+        let handle = open(&mut cpu, CREATE_ALWAYS);
+        cpu.bytes_mut(DATA, 4).copy_from_slice(b"save");
+        assert_eq!(write_file(&mut cpu, handle, DATA, 4), (4, None));
+        close_file(&mut cpu, handle);
+        assert_eq!(std::fs::read(&save).unwrap(), b"save");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The game goes on as if the save were whole, because it would crash otherwise, and
+    /// the cut-off file is gone, so nobody loads it.
+    #[test]
+    fn a_save_cut_off_by_a_full_disk_is_deleted_and_the_game_goes_on() {
+        let (mut cpu, folder, save) = folder("cut-off");
+        let handle = open(&mut cpu, CREATE_ALWAYS);
+        cpu.host.script.disk_room = Some(10);
+        for _ in 0..3 {
+            assert_eq!(write_file(&mut cpu, handle, DATA, 8), (8, None));
+        }
+        assert_eq!(std::fs::metadata(&save).unwrap().len(), 10);
+        close_file(&mut cpu, handle);
+        assert!(!save.exists());
+        assert_eq!(cpu.host.script.deleted, ["SAVE0.Z95"], "what the zones' `deleted:` step asks for");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A file the game only changes is never deleted, and there the game is told.
+    #[test]
+    fn a_full_disk_fails_a_write_into_an_existing_file_and_keeps_it() {
+        let (mut cpu, folder, save) = folder("existing");
+        let handle = open(&mut cpu, OPEN_EXISTING);
+        cpu.host.script.disk_room = Some(10);
+        assert_eq!(write_file(&mut cpu, handle, DATA, 8), (8, None));
+        assert_eq!(write_file(&mut cpu, handle, DATA, 8), (2, Some(ERROR_DISK_FULL)));
+        assert_eq!(cpu.host.last_error, ERROR_DISK_FULL);
+        close_file(&mut cpu, handle);
+        assert!(save.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The real thing: Linux's device that is always full.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_is_told_from_other_failures() {
+        let mut cpu = crate::cpu::test_cpu();
+        let path = Path::new("/dev/full");
+        let handle = cpu.host.handle();
+        let file = FileData::Disk(std::fs::OpenOptions::new().write(true).open(path).unwrap());
+        cpu.host.files.insert(handle, OpenFile::new(file, path.to_path_buf()));
+        assert_eq!(write_file(&mut cpu, handle, DATA, 4096), (0, Some(ERROR_DISK_FULL)));
+    }
+
+    #[test]
+    fn the_note_names_the_file_and_a_full_disk() {
+        assert_eq!(write_failure_note("SAVE0.Z95", true), "Not saved: the disk is full (SAVE0.Z95)");
+        assert_eq!(write_failure_note("SAVE0.Z95", false), "Not saved: can't write SAVE0.Z95");
+    }
+}
+
+#[cfg(test)]
+mod file_date_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// Two saves whose names and ages disagree: the second is the newer.
+    fn saves(folder: &Path) -> [(&'static str, SystemTime); 2] {
+        let _ = std::fs::remove_dir_all(folder);
+        std::fs::create_dir_all(folder.join("SAVE")).unwrap();
+        [("SG.1", 1_010_000_000), ("SG.2", 1_797_768_000)].map(|(name, seconds)| {
+            let written = UNIX_EPOCH + Duration::from_secs(seconds);
+            std::fs::File::create(folder.join("SAVE").join(name)).unwrap().set_modified(written).unwrap();
+            (name, written)
+        })
+    }
+
+    /// Until 2026-12-22 every file had a date of 0 here, so a game's list of saves had no
+    /// order but the names' (Discworld Noir), or a save counted as none (Drakan).
+    #[test]
+    fn a_search_and_an_open_file_report_when_a_file_was_written() {
+        // The last write time in WIN32_FIND_DATAA and in BY_HANDLE_FILE_INFORMATION, and
+        // the name in the first.
+        const WRITTEN: u32 = 20;
+        const NAME: u32 = 44;
+        const DATA: u32 = 0x1000;
+        let folder = std::env::temp_dir().join(format!("recomp-file-dates-{}", std::process::id()));
+        let saves = saves(&folder);
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.folder = folder.clone();
+        let handle = find_first(&mut cpu, "SAVE\\SG.*".to_string(), DATA);
+        assert_ne!(handle, INVALID);
+        for (index, (name, written)) in saves.into_iter().enumerate() {
+            assert_eq!((cpu.string(DATA + NAME), cpu.r64(DATA + WRITTEN)), (name.to_string(), file_dates::windows(written)));
+            assert_eq!(find_next(&mut cpu, handle, DATA), u32::from(index == 0));
+        }
+        let path = folder.join("SAVE").join("SG.1");
+        let open = cpu.host.handle();
+        cpu.host.files.insert(open, OpenFile::new(FileData::Disk(std::fs::File::open(&path).unwrap()), path));
+        assert_eq!(file_information(&mut cpu, open, DATA), 1);
+        assert_eq!(cpu.r64(DATA + WRITTEN), file_dates::windows(saves[0].1));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

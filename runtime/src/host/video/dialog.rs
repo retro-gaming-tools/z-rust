@@ -197,7 +197,7 @@ pub(super) fn run(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -
     let answer = 'dialog: loop {
         let mut event = Event([0; 128]);
         while unsafe { (video.poll_event)(&mut event) } {
-            video.convert(&mut event);
+            video.convert_overlay(&mut event);
             note_held(cpu, &event);
             match event.u32_at(0) {
                 EVENT_QUIT => std::process::exit(0),

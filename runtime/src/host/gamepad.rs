@@ -9,6 +9,7 @@ use std::time::Instant;
 
 const WM_KEYDOWN: u32 = 0x100;
 const WM_KEYUP: u32 = 0x101;
+const WM_CHAR: u32 = 0x102;
 const WM_MOUSEMOVE: u32 = 0x200;
 const WM_LBUTTONDOWN: u32 = 0x201;
 const WM_LBUTTONUP: u32 = 0x202;
@@ -35,14 +36,13 @@ pub const BUTTON_DPAD_UP: u8 = 11;
 pub const BUTTON_DPAD_DOWN: u8 = 12;
 pub const BUTTON_DPAD_LEFT: u8 = 13;
 pub const BUTTON_DPAD_RIGHT: u8 = 14;
+const KEY_RETURN: u32 = 0x0d;
 const KEY_ESCAPE: u32 = 0x1b;
 const KEY_LEFT: u32 = 0x25;
 const KEY_UP: u32 = 0x26;
 const KEY_RIGHT: u32 = 0x27;
 const KEY_DOWN: u32 = 0x28;
 
-const SCREEN_RIGHT: i32 = 639;
-const SCREEN_BOTTOM: i32 = 479;
 /// Worn sticks don't quite centre, so small readings count as none.
 const DEAD_ZONE: f32 = 0.18;
 /// Pixels a second at full tilt, for the left stick and the right stick.
@@ -59,11 +59,17 @@ pub struct Pad {
     /// Fractions of a pixel carried over, so slow movement still moves.
     leftover: [f32; 2],
     held: u32,
+    /// Whether one of the game's pages with a list is open, where Enter is its Ok.
+    list_page: bool,
+    /// Whether the D-pad chose a line there since the pointer last moved.
+    line_chosen: bool,
+    /// Whether the button that clicks went down as Enter: so does its release.
+    enter_held: bool,
 }
 
 impl Default for Pad {
     fn default() -> Pad {
-        Pad { sticks: [[0.0; 2]; 2], triggers: [false; 2], last: Instant::now(), leftover: [0.0; 2], held: 0 }
+        Pad { sticks: [[0.0; 2]; 2], triggers: [false; 2], last: Instant::now(), leftover: [0.0; 2], held: 0, list_page: false, line_chosen: false, enter_held: false }
     }
 }
 
@@ -159,12 +165,37 @@ pub fn advance(cpu: &mut Cpu) {
     if whole == [0, 0] {
         return;
     }
+    pad.line_chosen = false;
     let (x, y) = cpu.host.pointer;
-    let x = (x as i32 + whole[0]).clamp(0, SCREEN_RIGHT) as u32;
-    let y = (y as i32 + whole[1]).clamp(0, SCREEN_BOTTOM) as u32;
+    let (width, height) = super::ddraw::picture_size(cpu);
+    let x = (x as i32 + whole[0]).clamp(0, width as i32 - 1) as u32;
+    let y = (y as i32 + whole[1]).clamp(0, height as i32 - 1) as u32;
     cpu.host.pointer = (x, y);
     let held = video::held_keys(cpu);
     cpu.host.post((WM_MOUSEMOVE, held, x | (y << 16)));
+}
+
+/// One of the game's pages with a list of lines and an Ok button opens or closes. There
+/// the D-pad chooses a line, and the button that clicks then presses Ok: a click where the
+/// pointer happens to be, mostly beside the page, would close it (user, 2026-12-28).
+pub fn list_page(cpu: &mut Cpu, open: bool) {
+    cpu.host.pad.list_page = open;
+    cpu.host.pad.line_chosen = false;
+}
+
+/// Presses a key or lets it go, for a game that reads messages and for a DOS program,
+/// which gets none and reads the keyboard from its interrupt.
+fn send_key(cpu: &mut Cpu, key: u32, down: bool) {
+    cpu.host.post((if down { WM_KEYDOWN } else { WM_KEYUP }, key, 0));
+    if down && key == KEY_RETURN {
+        // As the keyboard does: this key is a character as well.
+        cpu.host.post((WM_CHAR, key, 0));
+    }
+    if cpu.host.timers.dos {
+        if let Some(code) = super::dinput::code_of_virtual_key(key) {
+            super::pc::key(cpu, code, down);
+        }
+    }
 }
 
 /// Handles a controller button going down or up.
@@ -185,6 +216,15 @@ pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
     // In a mission, some buttons are the game's own keys.
     if cpu.host.pad_keys.button(button, down, Instant::now()) {
         return;
+    }
+    let pad = &mut cpu.host.pad;
+    if button == BUTTON_SOUTH && if down { pad.list_page && pad.line_chosen } else { pad.enter_held } {
+        pad.enter_held = down;
+        send_key(cpu, KEY_RETURN, down);
+        return;
+    }
+    if down && pad.list_page && matches!(button, BUTTON_DPAD_UP | BUTTON_DPAD_DOWN) {
+        pad.line_chosen = true;
     }
     let (x, y) = cpu.host.pointer;
     let position = x | (y << 16);
@@ -209,13 +249,7 @@ pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
         BUTTON_DPAD_RIGHT => KEY_RIGHT,
         _ => return,
     };
-    cpu.host.post((if down { WM_KEYDOWN } else { WM_KEYUP }, key, 0));
-    // A DOS program gets no messages: it reads the keyboard from its interrupt.
-    if cpu.host.timers.dos {
-        if let Some(code) = super::dinput::code_of_virtual_key(key) {
-            super::pc::key(cpu, code, down);
-        }
-    }
+    send_key(cpu, key, down);
 }
 
 /// The button a script step names: `pad:start`, `paddown:up`.
@@ -276,6 +310,60 @@ mod tests {
         set_button(&mut cpu, BUTTON_START, false);
         assert!(cpu.host.messages.is_empty());
         assert_eq!(cpu.host.pad_keys.ask(false, Instant::now()).map(|key| key as u8), Some(b'm'));
+    }
+
+    /// What a press and release of a button sends.
+    fn sent(cpu: &mut Cpu, button: u8) -> Vec<u32> {
+        cpu.host.messages.clear();
+        set_button(cpu, button, true);
+        set_button(cpu, button, false);
+        cpu.host.messages.iter().map(|message| message.0).collect()
+    }
+
+    #[test]
+    fn a_presses_ok_after_the_d_pad_chose_a_line() {
+        const CLICK: [u32; 2] = [WM_LBUTTONDOWN, WM_LBUTTONUP];
+        const ENTER: [u32; 3] = [WM_KEYDOWN, WM_CHAR, WM_KEYUP];
+        let mut cpu = crate::cpu::test_cpu();
+        // Without such a page the D-pad changes nothing.
+        sent(&mut cpu, BUTTON_DPAD_DOWN);
+        assert_eq!(sent(&mut cpu, BUTTON_SOUTH), CLICK);
+        list_page(&mut cpu, true);
+        assert_eq!(sent(&mut cpu, BUTTON_SOUTH), CLICK);
+        sent(&mut cpu, BUTTON_DPAD_DOWN);
+        assert_eq!(sent(&mut cpu, BUTTON_SOUTH), ENTER);
+        assert_eq!(cpu.host.messages[0], (WM_KEYDOWN, KEY_RETURN, 0));
+        // The question before a save is replaced: once more.
+        assert_eq!(sent(&mut cpu, BUTTON_SOUTH), ENTER);
+        // Left and right choose no line.
+        list_page(&mut cpu, true);
+        sent(&mut cpu, BUTTON_DPAD_LEFT);
+        assert_eq!(sent(&mut cpu, BUTTON_SOUTH), CLICK);
+    }
+
+    #[test]
+    fn enter_is_let_go_after_its_page_has_closed() {
+        let mut cpu = crate::cpu::test_cpu();
+        list_page(&mut cpu, true);
+        sent(&mut cpu, BUTTON_DPAD_UP);
+        cpu.host.messages.clear();
+        set_button(&mut cpu, BUTTON_SOUTH, true);
+        list_page(&mut cpu, false);
+        set_button(&mut cpu, BUTTON_SOUTH, false);
+        assert_eq!(cpu.host.messages.iter().last(), Some(&(WM_KEYUP, KEY_RETURN, 0)));
+        assert_eq!(sent(&mut cpu, BUTTON_SOUTH), [WM_LBUTTONDOWN, WM_LBUTTONUP]);
+    }
+
+    #[test]
+    fn the_stick_takes_the_button_back_for_the_pointer() {
+        let mut cpu = crate::cpu::test_cpu();
+        list_page(&mut cpu, true);
+        sent(&mut cpu, BUTTON_DPAD_UP);
+        cpu.host.pointer = (0, 0);
+        set_axis(&mut cpu, 0, 1.0);
+        cpu.host.pad.last = Instant::now() - std::time::Duration::from_millis(100);
+        advance(&mut cpu);
+        assert_eq!(sent(&mut cpu, BUTTON_SOUTH), [WM_LBUTTONDOWN, WM_LBUTTONUP]);
     }
 
     #[test]

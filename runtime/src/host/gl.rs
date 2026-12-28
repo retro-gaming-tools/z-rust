@@ -284,6 +284,60 @@ impl Cover {
     }
 }
 
+/// Copies a part of a texture, `u_from` (left, top, width, height in texels),
+/// enlarged `u_scale` times. Every texel keeps hard edges, with only the window's
+/// pixels that lie on an edge mixed, so the picture is as sharp as the size
+/// allows and no texel looks wider than its neighbour.
+pub const PART_FRAGMENT: &str = "#version 330 core
+uniform sampler2D u_picture;
+uniform vec4 u_from;
+uniform vec2 u_scale;
+in vec2 v_at;
+out vec4 o_color;
+void main() {
+    vec2 at = u_from.xy + v_at * u_from.zw;
+    vec2 scale = max(u_scale, vec2(1.0));
+    vec2 inner = 0.5 - 0.5 / scale;
+    vec2 off = fract(at) - 0.5;
+    at = floor(at) + 0.5 + (off - clamp(off, -inner, inner)) * scale;
+    at = clamp(at, u_from.xy + 0.5, u_from.xy + u_from.zw - 0.5);
+    o_color = texture(u_picture, at / vec2(textureSize(u_picture, 0)));
+}
+";
+
+/// A program that draws a part of a texture over the viewport.
+pub struct Part {
+    program: u32,
+    turn: i32,
+    from: i32,
+    scale: i32,
+}
+
+impl Part {
+    pub fn new(gl: &Gl) -> Result<Part, String> {
+        let program = gl.program(COVER_VERTEX, PART_FRAGMENT, &[])?;
+        Ok(Part { program, turn: gl.uniform(program, c"u_turn"), from: gl.uniform(program, c"u_from"), scale: gl.uniform(program, c"u_scale") })
+    }
+
+    /// Draws the texels `from` over the viewport `to` (as `glViewport` takes it).
+    /// The caller has set the target, and gives `Cover`'s vertex array.
+    pub fn draw(&self, gl: &Gl, array: u32, texture: u32, from: [f32; 4], to: (i32, i32, i32, i32)) {
+        unsafe {
+            (gl.viewport)(to.0, to.1, to.2, to.3);
+            (gl.use_program)(self.program);
+            (gl.uniform_1i)(self.turn, 1);
+            (gl.uniform_4f)(self.from, from[0], from[1], from[2], from[3]);
+            (gl.uniform_2f)(self.scale, to.2 as f32 / from[2], to.3 as f32 / from[3]);
+            (gl.bind_vertex_array)(array);
+            (gl.active_texture)(TEXTURE0);
+            (gl.bind_texture)(TEXTURE_2D, texture);
+            (gl.disable)(DEPTH_TEST);
+            (gl.depth_mask)(0);
+            (gl.draw_arrays)(TRIANGLES, 0, 3);
+        }
+    }
+}
+
 /// The largest area of this shape that fits in the window, centred: x, y,
 /// width and height.
 pub fn letterbox(window: (i32, i32), shape: (i32, i32)) -> (i32, i32, i32, i32) {

@@ -33,6 +33,10 @@ fn open_in(folder: PathBuf) -> Option<(PathBuf, std::fs::File)> {
 pub fn start(title: &str, version: &str, fallback: impl FnOnce() -> Option<PathBuf>) {
     let opened = crate::host::launcher::files_folder().and_then(open_in).or_else(|| fallback().and_then(open_in));
     if let Some((path, file)) = opened {
+        // A crash report goes to this log too: its handler can't open files.
+        if let Ok(crash) = std::fs::OpenOptions::new().append(true).open(&path) {
+            crate::sys::crash_log(crash);
+        }
         let _ = PATH.set(path);
         *LOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(file);
     }
@@ -46,6 +50,19 @@ pub fn line(text: &str) {
             let _ = file.write_all(format!("{text}\n").as_bytes());
         }
     }
+}
+
+/// Prints a line and adds it to the log too, for what a player's log should tell, such as why
+/// the game ended.
+pub fn say(text: &str) {
+    println!("{text}");
+    line(text);
+}
+
+/// For tests: the log goes to this file from now on.
+#[cfg(test)]
+pub fn start_at(path: &std::path::Path) {
+    *LOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = std::fs::File::create(path).ok();
 }
 
 pub fn path() -> Option<PathBuf> {

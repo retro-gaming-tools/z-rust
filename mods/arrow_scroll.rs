@@ -1,4 +1,4 @@
-//! launcher: Scroll with arrows / D-pad
+//! launcher-advanced: Scroll with arrows / D-pad
 //!
 //! Scrolls the battlefield with the arrow keys and the controller's D-pad, in
 //! `WINZ.EXE`. `arrow_scroll_dos.rs` does the same for `ZED.EXE`, under this
@@ -44,7 +44,12 @@ pub fn f_004188be(cpu: &mut Cpu) {
         }
         (cpu.eax, cpu.ecx, cpu.edx, cpu.ebx, cpu.esi, cpu.edi, cpu.ebp) = saved;
     }
+    if super::hires::follow_step(cpu) {
+        cpu.returned_to = cpu.pop();
+        return;
+    }
     o_004188be(cpu);
+    super::hires::limit_scroll(cpu);
 }
 
 /// The message list's previous entry: not for the Up key while it scrolls.

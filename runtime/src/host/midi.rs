@@ -399,6 +399,7 @@ pub fn property(cpu: &mut Cpu, handle: u32, data: u32, flags: u32) -> u32 {
 }
 
 pub fn out(cpu: &mut Cpu, handle: u32, header: u32) -> u32 {
+    super::audio::catch_up(cpu);
     let flags = cpu.r32(header + HEADER_FLAGS);
     cpu.w32(header + HEADER_FLAGS, (flags | MHDR_INQUEUE | MHDR_ISSTRM) & !MHDR_DONE);
     let Some(stream) = stream_mut(cpu, handle) else { return MMSYSERR_INVALHANDLE };
@@ -407,6 +408,7 @@ pub fn out(cpu: &mut Cpu, handle: u32, header: u32) -> u32 {
 }
 
 pub fn set_playing(cpu: &mut Cpu, handle: u32, playing: bool) -> u32 {
+    super::audio::catch_up(cpu);
     let Some(stream) = stream_mut(cpu, handle) else { return MMSYSERR_INVALHANDLE };
     stream.playing = playing;
     if !playing {

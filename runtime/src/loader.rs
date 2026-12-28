@@ -667,6 +667,16 @@ fn start(game: &'static Game, folder: String, disc: Option<std::path::PathBuf>, 
         hits: HashMap::new(),
         error_function: None,
     };
+    // The DOS program keeps its low memory: the BIOS data and the PSP lie in it.
+    if !images[0].1.is_dos() {
+        crate::sys::protect_null_page(cpu.memory);
+    }
+    println!(
+        "memory: guest {:p} to {:p}, the game thread's host heap at {:p}",
+        cpu.memory,
+        cpu.memory.wrapping_add(1 << 32),
+        &*cpu.host as *const host::State
+    );
     let errors = cpu.host.script.steps.front().and_then(|step| step.strip_prefix("errors:").map(str::to_string));
     if let Some(address) = errors {
         cpu.host.script.steps.pop_front();
@@ -779,6 +789,9 @@ pub struct Settings {
     pub fullscreen: bool,
     /// Whether each picture waits for the display's refresh, so none is torn.
     pub vsync: bool,
+    /// The screen size a mod gives the game for a larger view, or (0, 0) for
+    /// the original's. Handed to mods as `RECOMP_RESOLUTION=WIDTHxHEIGHT`.
+    pub resolution: (u32, u32),
     /// Whether Glide is drawn by the processor instead of the graphics card.
     pub processor: bool,
     /// Whether settings, `recomp.log` and unpacked discs go to the XDG folders (Linux).
@@ -793,6 +806,12 @@ pub struct Settings {
     pub language: usize,
     /// One for each of the game's optional mods: whether it's on.
     pub mods: Vec<bool>,
+}
+
+/// Reads `WIDTHxHEIGHT`.
+pub(crate) fn size_from(text: &str) -> Option<(u32, u32)> {
+    let (width, height) = text.trim().split_once('x')?;
+    Some((width.parse().ok()?, height.parse().ok()?))
 }
 
 /// The renderer or language named by a label or a switch, ignoring case.
@@ -816,7 +835,7 @@ fn command_with_choices(game: &Game, settings: &Settings) -> String {
 
 pub const DEFAULT_SCALE: u32 = 3;
 
-/// Reads `[folder] [--scale=N] [--fullscreen] [--vsync=on|off] [--drawing=processor|card] [--renderer=NAME] [--language=NAME]
+/// Reads `[folder] [--scale=N] [--fullscreen] [--resolution=WIDTHxHEIGHT] [--vsync=on|off] [--drawing=processor|card] [--renderer=NAME] [--language=NAME]
 /// [--mod-off=NAME] [--mod-on=NAME] [--disc=PATH] [--soundfont=PATH] [--play] [game switches]`.
 fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
     let has = |wanted: &str| arguments.iter().any(|argument| argument.eq_ignore_ascii_case(wanted));
@@ -831,6 +850,10 @@ fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
         // Off unless asked or saved (user, 2026-12-11, with the launcher's VSync row). Every
         // earlier save wrote `vsync=1`, so those players keep On.
         vsync: has("--vsync=on"),
+        resolution: arguments
+            .iter()
+            .find_map(|argument| size_from(argument.strip_prefix("--resolution=")?))
+            .unwrap_or((0, 0)),
         processor: has("--drawing=processor"),
         xdg: host::launcher::xdg_on(),
         skip_launcher: false,
@@ -879,6 +902,9 @@ pub fn run(game: &'static Game) {
     if !settings.vsync {
         std::env::set_var("RECOMP_NO_VSYNC", "1");
     }
+    if settings.resolution != (0, 0) {
+        std::env::set_var("RECOMP_RESOLUTION", format!("{}x{}", settings.resolution.0, settings.resolution.1));
+    }
     // The player's own RECOMP_GLIDE wins, as it does for tests.
     if settings.processor && std::env::var_os("RECOMP_GLIDE").is_none() {
         std::env::set_var("RECOMP_GLIDE", "cpu");
@@ -916,7 +942,7 @@ pub fn run(game: &'static Game) {
     } else {
         None
     };
-    let thread = std::thread::Builder::new().stack_size(HOST_STACK).spawn(move || start(game, folder, disc, switches, mods, command));
+    let thread = std::thread::Builder::new().name("game".into()).stack_size(HOST_STACK).spawn(move || start(game, folder, disc, switches, mods, command));
     if thread.expect("couldn't start the game's thread").join().is_err() {
         std::process::exit(1);
     }

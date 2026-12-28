@@ -396,6 +396,8 @@ impl Cpu {
     /// Calls any guest address. The caller has pushed the return address.
     pub fn call(&mut self, address: u32) {
         if address >= IMPORT_BASE {
+            crate::sys::note_call(self.r32(self.esp));
+            crate::sys::note_stack(self.esp);
             let host = &self.imports[(address - IMPORT_BASE) as usize];
             if self.trace && self.trace_filter.as_ref().is_none_or(|filter| host.name.contains(filter.as_str())) {
                 let arguments = [self.r32(self.esp + 4), self.r32(self.esp + 8), self.r32(self.esp + 12)];

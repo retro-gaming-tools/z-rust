@@ -2,6 +2,38 @@
 use recomp_runtime::Cpu;
 use super::*;
 
+pub fn f_010acccf(cpu: &mut Cpu) {
+ if cpu.profiling { cpu.hit(0x10acccf); }
+ let mut pc: u32 = 0x10acccf;
+ loop { match pc {
+ 0x10acccf => {
+  { cpu.sub32(cpu.esi, cpu.r32(0x1134f7cu32)); }
+  if !cpu.cf { pc = 0x10acd06; continue; }
+  pc = 0x10accd7; continue;
+ }
+ 0x10accd7 => {
+  { let v: u16 = cpu.r16(0x0u32.wrapping_add(cpu.esi)); cpu.ebx = (cpu.ebx & 0xffff0000) | v as u32; }
+  { let v: u16 = cpu.r16(0x2u32.wrapping_add(cpu.esi)); cpu.eax = (cpu.eax & 0xffff0000) | v as u32; }
+  { let v: u32 = cpu.esi.wrapping_add(0x4u32); cpu.esi = v; }
+  { let v: u32 = (cpu.eax as u16) as i16 as i32 as u32; cpu.ebp = v; }
+  { let v: u32 = cpu.imul2_32(cpu.ebp, cpu.r32(0x0u32.wrapping_add(cpu.edx))); cpu.ebp = v; }
+  { let v: u32 = cpu.sar32(cpu.ebp, 7u32); cpu.ebp = v; }
+  { let v: u32 = cpu.r32(0x0u32.wrapping_add(cpu.edi)).wrapping_add(cpu.ebp); cpu.w32(0x0u32.wrapping_add(cpu.edi), v); }
+  { let v: u32 = (cpu.ebx as u16) as i16 as i32 as u32; cpu.ebp = v; }
+  { let v: u32 = cpu.imul2_32(cpu.ebp, cpu.r32(0x400u32.wrapping_add(cpu.edx))); cpu.ebp = v; }
+  { let v: u32 = cpu.sar32(cpu.ebp, 7u32); cpu.ebp = v; }
+  { let v: u32 = cpu.r32(0x0u32.wrapping_add(cpu.edi)).wrapping_add(cpu.ebp); cpu.w32(0x0u32.wrapping_add(cpu.edi), v); }
+  { let v: u32 = cpu.edi.wrapping_add(0x4u32); cpu.edi = v; }
+  { cpu.sub32(cpu.edi, cpu.r32(0x1134f84u32)); }
+  if cpu.cf { cpu.poll(); pc = 0x10acccf; continue; }
+  pc = 0x10acd06; continue;
+ }
+ 0x10acd06 => {
+  cpu.returned_to = cpu.r32(cpu.esp); cpu.esp = cpu.esp.wrapping_add(4);  return;
+ }
+ _ => { cpu.call(pc); return; }
+ } }
+}
 pub fn f_010acd07(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x10acd07); }
  let mut pc: u32 = 0x10acd07;

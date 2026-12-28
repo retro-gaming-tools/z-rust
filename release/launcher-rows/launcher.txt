@@ -1,0 +1,11 @@
+tab: Main
+title: Z
+tabs: Main, Graphics, Sound, Hotkeys, Advanced
+status: Found: Windows 95 release, on disc
+theme: style=iron;background=07070c;panel=34343a;selected=4a2622;border=e0301e;text=e8e4dc;value=ff7a3c;good=9be05a;bad=ff4632;dim=948e86
+row: Choose folder... | 
+row: Choose a disc image or game file | 
+row: Start game | 
+row: Quit | 
+footer: Drop a disc image or folder here
+footer: Arrows/d-pad, Enter/A, Esc to quit

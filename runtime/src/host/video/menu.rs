@@ -404,7 +404,7 @@ pub(super) fn run(cpu: &mut Cpu, _title: &str, items: &[Item]) -> Option<u32> {
     let picked = 'menu: loop {
         let mut event = Event([0; 128]);
         while unsafe { (video.poll_event)(&mut event) } {
-            video.convert(&mut event);
+            video.convert_overlay(&mut event);
             note_held(cpu, &event);
             let mut press = None;
             // Moves along the bar or a list, by key or d-pad.

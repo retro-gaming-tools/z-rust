@@ -105,6 +105,12 @@ fn format(cpu: &Cpu, pattern: &str, mut next: impl FnMut(&Cpu) -> u32) -> String
     output
 }
 
+/// Whether Alt or the controller's Back button opens the menu bar now. Not while the game
+/// would ignore whatever is picked there, as Z does in a mission (user, 2026-12-28).
+pub(super) fn menu_opens(cpu: &Cpu) -> bool {
+    cpu.host.menu_shown != 0 && cpu.host.menu_ignored.is_none_or(|at| cpu.r32(at) == 0)
+}
+
 fn peek_message(cpu: &mut Cpu, at: u32, flags: u32) -> u32 {
     const REMOVE: u32 = 1;
     script::advance(cpu);
@@ -118,12 +124,15 @@ fn peek_message(cpu: &mut Cpu, at: u32, flags: u32) -> u32 {
         cpu.host.messages.push_back((WM_TIMER, id, callback));
     }
     let waiting = cpu.host.menu_shown != 0 && cpu.host.draw.window_picture.is_some() && !cpu.host.menu_picked;
-    if cpu.host.menu_due && waiting {
+    // Not on the way out, after the game's own Exit.
+    const WM_QUIT: u32 = 0x12;
+    let ending = cpu.host.messages.iter().any(|message| message.0 == WM_QUIT);
+    if cpu.host.menu_due && waiting && menu_opens(cpu) && !ending {
         cpu.host.menu_due = false;
         open_menu(cpu);
     }
-    // Alt or the controller's Back asked for it, anywhere in the game.
-    if std::mem::take(&mut cpu.host.menu_wanted) && cpu.host.menu_shown != 0 {
+    // Alt or the controller's Back asked for it.
+    if std::mem::take(&mut cpu.host.menu_wanted) && menu_opens(cpu) {
         open_menu(cpu);
     }
     let Some(&(message, wparam, lparam)) = cpu.host.messages.front() else { return 0 };
@@ -264,6 +273,7 @@ fn open_menu(cpu: &mut Cpu) {
     items.push(video::menu::Item { separator: true, ..Default::default() });
     items.push(video::menu::Item { text: "Quit".to_string(), command: QUIT, ..Default::default() });
     let title = cpu.host.title;
+    cpu.host.menu_opened = true;
     match video::show_menu(cpu, title, &items) {
         Some(QUIT) => {
             println!("the player quit from the menu");
@@ -489,7 +499,7 @@ pub fn find_user(name: &str) -> Option<GuestFn> {
         "IsIconic" 1 |_cpu| { 0 }
         "ShowCursor" 1 |_cpu| { 0 }
         "InvalidateRect" 3 |_cpu| { 1 }
-        "GetWindowLongA" 2 |_cpu| { 0 }
+        "GetWindowLongA" 2 |cpu| { let (window, index) = (cpu.arg(0), cpu.arg(1) as i32); dialog_box::long(cpu, window, index) }
         "SetClassLongA" 3 |_cpu| { 0 }
         "RegisterWindowMessageA" 1 |_cpu| { 0xc000 }
         // The window has no menu bar: the game gets handles, and nothing is shown.
@@ -556,7 +566,15 @@ pub fn find_user(name: &str) -> Option<GuestFn> {
                 let (window, ticks) = (cpu.host.window, cpu.host.started.elapsed().as_millis() as u32);
                 return_value!(super::call_guest(cpu, lparam, &[window, WM_TIMER, wparam, ticks]));
             }
-            send(cpu, message, wparam, lparam)
+            let answer = send(cpu, message, wparam, lparam);
+            // The game has done what was picked in the menu bar, and neither drew nor showed
+            // a dialog, as with Movie Detail, which only sets a tick: the bar comes back. On
+            // Windows it never went away. Without this the title picture waited for good.
+            const WM_COMMAND: u32 = 0x111;
+            if message == WM_COMMAND && std::mem::take(&mut cpu.host.menu_picked) {
+                cpu.host.menu_due = cpu.host.menu_shown != 0;
+            }
+            answer
         }
         "SendMessageA" 4 |cpu| {
             let (window, message, wparam, lparam) = (cpu.arg(0), cpu.arg(1), cpu.arg(2), cpu.arg(3));
@@ -577,7 +595,8 @@ pub fn find_user(name: &str) -> Option<GuestFn> {
         "ReleaseDC" 2 |_cpu| { 1 }
         "FillRect" 3 |_cpu| { 1 }
         "MessageBoxA" 4 |cpu| {
-            println!("message box: {}: {}", cpu.string(cpu.arg(2)), cpu.string(cpu.arg(1)));
+            // In the log too: it's often the game's reason for ending.
+            crate::runlog::say(&format!("message box: {}: {}", cpu.string(cpu.arg(2)), cpu.string(cpu.arg(1))));
             1
         }
     }
@@ -613,5 +632,43 @@ pub fn find_gdi(name: &str) -> Option<GuestFn> {
         "StretchBlt" 11 |_cpu| { 1 }
         "GetSystemPaletteEntries" 4 |_cpu| { 0 }
         "SetDIBColorTable" 4 |_cpu| { 0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_user;
+    use crate::cpu::test_cpu;
+
+    #[test]
+    fn the_menu_bar_opens_only_while_the_game_takes_its_commands() {
+        let mut cpu = test_cpu();
+        assert!(!super::menu_opens(&cpu));
+        cpu.host.menu_shown = 1;
+        assert!(super::menu_opens(&cpu));
+        let ignored = cpu.allocate(4);
+        cpu.host.menu_ignored = Some(ignored);
+        assert!(super::menu_opens(&cpu));
+        cpu.w32(ignored, 2);
+        assert!(!super::menu_opens(&cpu));
+    }
+
+    #[test]
+    fn a_message_box_of_the_game_is_in_the_log() {
+        let path = std::env::temp_dir().join(format!("message-box-{}.log", std::process::id()));
+        crate::runlog::start_at(&path);
+        let mut cpu = test_cpu();
+        cpu.esp = cpu.allocate(0x1000) + 0x1000;
+        let (body, title) = (cpu.allocate(100), cpu.allocate(100));
+        cpu.write_string(body, "Cannot find the file");
+        cpu.write_string(title, "Z");
+        for argument in [0, title, body, 0, 0] {
+            cpu.push(argument);
+        }
+        find_user("MessageBoxA").unwrap()(&mut cpu);
+        assert_eq!(cpu.eax, 1);
+        let log = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(log.contains("message box: Z: Cannot find the file"), "{log:?}");
     }
 }

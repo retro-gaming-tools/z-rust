@@ -10,14 +10,17 @@ The coding was done by AI (Claude, by Anthropic). The testing was done by a huma
 
 - **Native on Windows and Linux** (AppImage), for both the Windows 95 and the DOS release: no DOSBox, Wine or compatibility settings.
 - **Controller support**: play both releases with a gamepad, whose sticks move the pointer ([controls](#controller)).
-- **Scroll with the arrow keys or the D-pad**, in both releases, beside the original's screen edges, right button and small map. The launcher's *Scroll with arrows / D-pad* row turns it off.
+- **Higher resolutions for the Windows release**, in the original's 4:3 shape: 800x600, 960x720 or 1280x960 show more of the battlefield, with the panel, the menus, the factory windows and the messages as large as before. The launcher's *Resolution* row picks the size.
+- **640x480 for the DOS release**, instead of 640x400: missions show 22% more of the battlefield, and their picture is sharper, as its lines are no longer stretched to 4:3. The same row picks it.
+- **Scroll with the arrow keys or the D-pad**, in both releases, beside the original's screen edges, right button and small map. The launcher's *Scroll with arrows / D-pad* row in the Advanced tab turns it off.
 - **The game's own keys on the controller**, in both releases: its menu, deselecting a unit, grouping the units on screen, the next unit under attack, the next robot and the way back to the fort each have a button in a mission ([controls](#controller)).
+- **Saves name themselves**, in both releases: choose an empty slot and the name field already holds the date and time, such as *28 Dec 14:32*, so you can save with only a controller. Type, and your name takes its place. The list shows the level in front of the name, as always, and a name you typed stays when you save over it.
 - **No installation or set-up**: pick a disc image, a real CD or a folder. The DOS release needs no sound, video or mouse driver set-up, and starts with SVGA on.
 - **Fullscreen or window**, switched with F11 at any time, with the Windows release's videos and the screens between them (YOU WON, the level's name) shown as large as the screen holds, at one size from start to end (the black bars some scenes have are the videos' own).
 - **Music without a MIDI device**: the port plays it on a built-in sound bank, or on a SoundFont (`.sf2`) of yours. The DOS release plays the arrangement written for General MIDI.
 - **Your old game comes along**: saves made with the original load, and an installed DOS copy keeps its options, saves and high scores.
 - **A launcher** in the look of the game's menus, which finds and checks your game files.
-- **VSync on or off**, in the launcher's Graphics tab or with F7 while you play.
+- **VSync on or off**, in the launcher's Graphics tab or with F12 while you play.
 
 ## The launcher
 
@@ -33,12 +36,12 @@ The settings are on tabs along the top: **Main**, **Graphics**, **Sound**, **Hot
 - **Choose folder...**: pick a folder in a dialog. You can also drop a folder or disc image onto the window.
 - **Choose a disc image or game file**: pick a disc image (`.iso`, `.bin`, `.img`, `.mdf`, `.cue`, `.ccd`) or any file of the game.
 - **CD** (only for an installed DOS copy, which needs its disc as the game's CD drive): the disc image or folder to use.
-- **Scroll with arrows / D-pad**: *On* by default, for both releases. In a mission the arrow keys and the controller's D-pad scroll the battlefield, two at once diagonally, at the speed of scrolling at the screen's edge. The Up and Down keys then no longer page through the game's messages. *Off* gives the keys back to the original. `--mod-off=arrow_scroll` on the command line turns it off too.
 
 **Graphics**
 
+- **Resolution**: how much of the battlefield you see. With the Windows release, *640 x 480* is the original's view; *800 x 600* shows 1.6 times as much, *960 x 720* 2.3 times and *1280 x 960* 4 times. Units and buildings get smaller on the screen, as Z's pictures come in one size, while the panel, the bar, the menus, the factory windows and the messages keep theirs. Seeing more makes the game a little easier. The title, its menus and the videos stay as they are. With the DOS release, the row offers *640 x 400*, the original's view, and *640 x 480*, which shows 22% more; it counts for missions with SVGA on. `--resolution=960x720` on the command line does the same, also with `--play`.
 - **Display**: *Window* or *Fullscreen*.
-- **VSync**: *Off* by default; *On* shows each picture at the screen's refresh, so none is torn. The same as F7 in the game.
+- **VSync**: *Off* by default; *On* shows each picture at the screen's refresh, so none is torn. The same as F12 in the game.
 
 **Sound**
 
@@ -49,10 +52,11 @@ The settings are on tabs along the top: **Main**, **Graphics**, **Sound**, **Hot
 
 **Hotkeys**
 
-- Change the port's own keys (VSync, frame counter, fullscreen, listed in the order of their keys): choose a row, press the new key or controller button (B or Escape cancels); Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back F7, F10 and F11. While a row waits for its key, every key and button is taken for it, so the tab keys can be chosen as hotkeys too.
+- Change the port's own keys (frame counter, fullscreen, VSync, listed in the order of their keys): choose a row, press the new key or controller button (B or Escape cancels); Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back F10, F11 and F12. While a row waits for its key, every key and button is taken for it, so the tab keys can be chosen as hotkeys too.
 
 **Advanced**
 
+- **Scroll with arrows / D-pad**: *On* by default, for both releases. In a mission the arrow keys and the controller's D-pad scroll the battlefield, two at once diagonally, at the speed of scrolling at the screen's edge. The Up and Down keys then no longer page through the game's messages. *Off* gives the keys back to the original. `--mod-off=arrow_scroll` on the command line turns it off too.
 - **Skip launcher next time**: *On* starts the game straight away from then on. `--launcher` on the command line, or Shift held while the port starts, brings the launcher back.
 - **Files kept** (Linux only): *Beside program* (the default: `z-rust.settings.ini`, `z-rust.log` and unpacked discs beside the `.AppImage`) or *Home (XDG)* (`~/.config/z-rust` for the settings, `~/.local/share/z-rust` for the log and unpacked discs, for AppImage managers that keep all AppImages in one folder). `--xdg` on the command line does the same. A change counts at once and saves the settings; files already there aren't moved, and the running program's log stays where it was opened.
 
@@ -60,7 +64,7 @@ When something is wrong with the game files, or an installed copy's CD can't be 
 
 The launcher works with the mouse, the keyboard (arrow keys to choose and change, Enter to confirm, Escape to go back or quit) and a controller (d-pad to choose and change, A to confirm, Start to start the game, B to go back or quit, LB and RB to change tab).
 
-In the game, **F11** switches between fullscreen and a window, and **F10** shows or hides a frame counter. The port starts in fullscreen unless the launcher's Display row says Window. **F7** turns VSync off and on, with a short note saying which: on shows each picture at the screen's refresh, so none is torn; off (the default) shows it at once, for a little less input delay, and it can tear (turn it on if you see tearing). The choice is kept for the next start, and `--vsync=off` or `--vsync=on` on the command line sets it too. **The hotkeys belong to the port**: the game never sees them, so they can't be used for anything in the game. Move or turn them off on the launcher's *Hotkeys* tab if you need those keys.
+In the game, **F11** switches between fullscreen and a window, and **F10** shows or hides a frame counter. The port starts in fullscreen unless the launcher's Display row says Window. **F12** turns VSync off and on, with a short note saying which: on shows each picture at the screen's refresh, so none is torn; off (the default) shows it at once, for a little less input delay, and it can tear (turn it on if you see tearing). The choice is kept for the next start, and `--vsync=off` or `--vsync=on` on the command line sets it too. **The hotkeys belong to the port**: the game never sees them, so they can't be used for anything in the game (up to 0.8-beta VSync was on F7, one of the four keys, F6 to F9, that keep places on the map in the Windows release). Move or turn them off on the launcher's *Hotkeys* tab if you need those keys.
 
 ## Supported versions
 
@@ -103,10 +107,11 @@ You don't install the game: its installers don't run on modern systems. In the l
 
 - Both releases: the intro and logo videos, the menus, cutscenes, missions, saving and loading, sound effects and MIDI music.
 - Windows: the game's menu bar and dialogs, drawn by the port in the Windows 95 style, and videos shown as large as the screen holds.
-- DOS: SVGA (640x400) and VGA missions, edge scrolling on every side, and scrolling by dragging with the right button.
+- DOS: SVGA (640x400 or 640x480) and VGA missions, edge scrolling on every side, and scrolling by dragging with the right button.
 - The mouse's left, right and middle buttons, in both releases. The middle button does what the Space key does.
 - The game runs at its own speed: the Windows release's missions run at 18 frames a second, as the original did.
 - Saves made with the original.
+- If the disk is full while you save, the game goes on, shows *Not saved: the disk is full*, and leaves no broken save behind. A save you were overwriting is lost, so free some space and save again before you quit.
 
 ### Controller
 
@@ -125,10 +130,12 @@ The controller works as the mouse, and in a mission some of its buttons are keys
 | Left stick click | In a mission: to your fort (Return key) |
 | Right stick click | In a mission: the next robot (F1 key) |
 | D-pad | Scrolls the battlefield in a mission; arrow keys in menus, and everywhere with *Scroll with arrows / D-pad* off |
-| Back | The menu with **Quit** (Windows release) |
+| Back | On the title screen, the menu bar with **Quit** (Windows release) |
 | RB | Frame counter on and off |
 
-VSync (**F7** on the keyboard) has no button of its own; give it one on the launcher's *Hotkeys* tab. A button you make a hotkey there does only that, also in a mission.
+Saving needs no keyboard: press **Start** and choose *Save Game* with the pointer and **A**. Then choose a slot with the D-pad and press **A** to save, or click the slot and *Ok* with the pointer. The name field already holds the date and time. *Load Game* works the same way.
+
+VSync (**F12** on the keyboard) has no button of its own; give it one on the launcher's *Hotkeys* tab. A button you make a hotkey there does only that, also in a mission.
 
 ## Known limits
 
@@ -136,8 +143,10 @@ VSync (**F7** on the keyboard) has no button of its own; give it one on the laun
 - Music is General MIDI, on the built-in GeneralUser GS bank or yours, not a Roland MT-32. The DOS release's other arrangements, which its `SETSOUND` chose for a Roland MT-32, Sound Blaster FM, Gravis UltraSound and other cards, can't be chosen.
 - A bank of your own has to be a SoundFont 2 (`.sf2`) of up to 1 GB, and all of it is held in memory. DLS files, such as Windows' `gm.dls`, and compressed SF3 files can't be read: convert them to `.sf2` first. 24-bit samples play at 16 bits. The loudness was set for the built-in bank, so another may be louder or quieter against the sound effects.
 - No multiplayer.
-- The game is shown at its original resolution (640x480, or 640x400 and 320x200 in DOS), scaled to the window. Larger views of the battlefield are planned.
-- In the Windows release, Alt (or the controller's Back button) opens a menu with **Quit**, for fullscreen, where there's no window to close.
+- The Windows release's level editor, a program of its own, isn't part of the port.
+- The DOS release's missions are 640x400, 640x480 or, with SVGA off, 320x200, scaled to the window. Only the Windows release has larger views of the battlefield.
+- At 1280x960 the first level's map is a little narrower than the view, which leaves a black strip beside it.
+- In the Windows release, Alt (or the controller's Back button) opens the menu bar on the title screen, with **Quit** for fullscreen, where there's no window to close. During a mission, use the game's own menu (the *Menu* button, M or the controller's Start), which has *Load Game* and *Quit Game*.
 
 If something doesn't work, please open an issue and attach `z-rust.log`, which is beside the program (beside the `.AppImage` file on Linux). After starting again, it's `z-rust-previous.log`.
 

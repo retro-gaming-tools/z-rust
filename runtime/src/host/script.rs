@@ -12,11 +12,17 @@
 //! `trigger:lt` (a trigger pressed and released), `expect:ADDRESS,VALUE,MASK`
 //! and `expectnot:` (end the run when memory isn't or is that), `peek:ADDRESS` (prints the
 //! 32-bit value there, in hex), `answer:yes` or `answer:no` (how questions a
-//! mod asks are answered, since there's no window to click) and `quit`.
+//! mod asks are answered, since there's no window to click), `disk-full:BYTES` (the disk
+//! takes only that many more bytes from the game, decimal), `deleted:NAME` (ends the run
+//! unless a save of that name was cut off by that and deleted), `still:FRAMES` (ends the
+//! run unless the next FRAMES frames all look the same; `,LEFT,TOP,RIGHT,BOTTOM` after it
+//! leaves a rectangle out) and `quit`.
 //! For a game with a Windows menu bar: `command:ID` sends a menu command (in
 //! hex), `menu` prints the menu as the game has it now, `pick:0,2` picks the
 //! entry at those places in its lists, and `dialog:ID` prints a dialog
-//! template (in hex).
+//! template (in hex). `menu-bar:on` or `menu-bar:off` ends the run unless Alt would open
+//! the menu bar now, or wouldn't; `menu-bar:back` unless it opened by itself since the
+//! last `pick:`.
 //! With a display, as under `RECOMP_DISPLAY=1`, `stats` shows or hides the
 //! frame counter, and `window:NAME` saves what the window shows, with the
 //! counter or a mod's question over the picture, where `shot` saves the
@@ -45,6 +51,12 @@ pub struct Script {
     pub fps_mark: (u64, Instant),
     /// What `host::ask` answers with no window: yes unless `answer:no` said otherwise.
     pub answer: bool,
+    /// How many bytes the game can still write, once `disk-full:` has said so.
+    pub disk_room: Option<usize>,
+    /// The files deleted because a write to them failed, by name.
+    pub deleted: Vec<String>,
+    /// While `still:` runs: its first picture, and the number of the last frame seen.
+    pub still: Option<(Option<(u32, u32, Vec<u8>)>, u64)>,
     /// Whether the run has a script at all.
     pub scripted: bool,
     /// When the game last looked for messages, and whether a stall has been
@@ -62,6 +74,9 @@ impl Script {
             output: std::env::var("RECOMP_OUT").unwrap_or_else(|_| ".".to_string()),
             fps_mark: (0, Instant::now()),
             answer: true,
+            disk_room: None,
+            deleted: Vec::new(),
+            still: None,
             scripted: !text.trim().is_empty(),
             last_advance: Instant::now(),
             stall_reported: false,
@@ -114,8 +129,27 @@ pub(crate) fn changed_share(a: (u32, u32, &[u8]), b: (u32, u32, &[u8])) -> f64 {
     differing as f64 / (a.2.len() / 3) as f64
 }
 
+/// Makes a rectangle (left, top, right, bottom) of an RGB picture black.
+fn blank((width, height, pixels): &mut (u32, u32, Vec<u8>), (left, top, right, bottom): (u32, u32, u32, u32)) {
+    let right = right.min(*width);
+    for y in top..bottom.min(*height) {
+        if left < right {
+            pixels[((y * *width + left) * 3) as usize..((y * *width + right) * 3) as usize].fill(0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_blanked_rectangle_stays_in_the_picture() {
+        let mut picture = (3, 2, vec![9u8; 18]);
+        super::blank(&mut picture, (1, 1, 9, 9));
+        assert_eq!(picture.2, [vec![9u8; 12], vec![0u8; 6]].concat());
+        super::blank(&mut picture, (5, 0, 9, 9));
+        assert_eq!(picture.2[..12], [9u8; 12]);
+    }
+
     #[test]
     fn changed_share_counts_differing_pixels() {
         let a = [0u8; 12];
@@ -420,6 +454,42 @@ pub fn advance(cpu: &mut Cpu) {
                 }
                 println!("changed {share:.1}% from {name}: ok");
             }
+            // `still:FRAMES`: ends the run with an error when one of the next
+            // FRAMES frames the game shows isn't like the first of them, as when
+            // its two screens hold different pictures and take turns.
+            // `still:FRAMES,LEFT,TOP,RIGHT,BOTTOM` leaves out what's in there.
+            "still" => {
+                let (frames, except) = value.split_once(',').unwrap_or((value, ""));
+                let left: u32 = frames.parse().unwrap_or(1);
+                let (first, seen) = cpu.host.script.still.take().unwrap_or((None, u64::MAX));
+                let shown = cpu.host.draw.frames;
+                let (first, left) = if shown == seen {
+                    (first, left)
+                } else {
+                    let Some(mut now) = ddraw::current_frame(cpu) else {
+                        println!("expect failed: no frame yet for still");
+                        std::process::exit(3);
+                    };
+                    if let [left, top, right, bottom] = except.split(',').filter_map(|part| part.parse().ok()).collect::<Vec<u32>>()[..] {
+                        blank(&mut now, (left, top, right, bottom));
+                    }
+                    let first = first.unwrap_or_else(|| now.clone());
+                    let share = changed_share((first.0, first.1, &first.2), (now.0, now.1, &now.2)) * 100.0;
+                    if share > 0.0 {
+                        println!("expect failed: frame {shown} differs in {share:.3}% of the picture from the first, which should stand still");
+                        std::process::exit(3);
+                    }
+                    (Some(first), left.saturating_sub(1))
+                };
+                if left == 0 {
+                    println!("still up to frame {shown}: ok");
+                } else {
+                    cpu.host.script.still = Some((first, shown));
+                    cpu.host.script.steps.push_front(format!("still:{left},{except}"));
+                    // Goes on at the next look for messages.
+                    return;
+                }
+            }
             "trigger" => {
                 let axis = if value == "lt" { gamepad::AXIS_LEFT_TRIGGER } else { gamepad::AXIS_RIGHT_TRIGGER };
                 println!("trigger {value} at {:?}", cpu.host.pointer);
@@ -441,6 +511,14 @@ pub fn advance(cpu: &mut Cpu) {
                 }
                 None => println!("{name}: no controller button {value:?}"),
             },
+            "disk-full" => cpu.host.script.disk_room = Some(value.parse().unwrap_or(0)),
+            "deleted" => {
+                if !cpu.host.script.deleted.iter().any(|name| name.eq_ignore_ascii_case(value)) {
+                    println!("expect failed: {value} wasn't cut off and deleted, only {:?}", cpu.host.script.deleted);
+                    std::process::exit(3);
+                }
+                println!("deleted {value}: ok");
+            }
             // Presses one of the port's hotkeys, by its name in `host/hotkeys.rs`.
             "hotkey" => crate::host::video::script_hotkey(cpu, value),
             "audio" => {
@@ -511,7 +589,15 @@ pub fn advance(cpu: &mut Cpu) {
                     .collect();
                 println!("stack {}", found.join(" "));
             }
-            // A tap of Alt, which opens the game's menu anywhere.
+            "menu-bar" => {
+                let opens = if value == "back" { cpu.host.menu_opened } else { super::user32::menu_opens(cpu) };
+                if opens != (value != "off") {
+                    println!("expect failed: the menu bar opens: {opens}, not {value}");
+                    std::process::exit(3);
+                }
+                println!("menu bar {value}: ok");
+            }
+            // A tap of Alt, which opens the game's menu.
             "alt" => cpu.host.menu_wanted = true,
             // Taken before the game starts: see `launcher::snapshot`.
             "launcher" => {}
@@ -558,6 +644,9 @@ pub fn advance(cpu: &mut Cpu) {
                     Some(item) => {
                         println!("picked {} ({:x})", item.text, item.command);
                         let command = item.command;
+                        // As the player's pick does.
+                        cpu.host.menu_picked = true;
+                        cpu.host.menu_opened = false;
                         cpu.host.messages.push_back((WM_COMMAND, command, 0));
                     }
                     None => println!("nothing to pick at {value}"),

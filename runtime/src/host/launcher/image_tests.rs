@@ -44,10 +44,13 @@ struct Player {
     game: Game,
     root: PathBuf,
     beside: PathBuf,
+    /// Saving and loading settings reads and sets the hotkeys, which other tests change.
+    _hotkeys: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Player {
     fn new(test: &str) -> Player {
+        let _hotkeys = hotkeys::list_lock();
         let root = std::env::temp_dir().join(format!("z-launcher-test-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let beside = root.join("program");
@@ -72,7 +75,7 @@ impl Player {
             cd: "",
             theme: "",
         };
-        Player { game, root, beside }
+        Player { game, root, beside, _hotkeys }
     }
 
     /// A folder with a `.cue` and the ISO 9660 `.bin` it names; returns the `.cue`.
@@ -93,6 +96,7 @@ impl Player {
             scale: 1,
             fullscreen: false,
             vsync: true,
+            resolution: (0, 0),
             processor: false,
             xdg: false,
             skip_launcher: false,
@@ -214,4 +218,23 @@ fn quitting_the_launcher_keeps_the_settings() {
     let again = player.next_launch();
     assert_eq!((again.scale, again.fullscreen), (4, true));
     assert_eq!(Path::new(&again.folder), std::fs::canonicalize(&german).unwrap());
+}
+
+/// Settings are saved and loaded with the hotkeys, one list for all tests: a player here waits
+/// for a test that has changed it, and doesn't save that test's keys and load them later.
+#[test]
+fn a_player_waits_for_the_list_of_hotkeys() {
+    let changed = hotkeys::list_lock();
+    let (done, finished) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        let player = Player::new("hotkeys");
+        let settings = player.settings(Path::new(""));
+        save(&player.game, &settings);
+        player.next_launch();
+        done.send(()).unwrap();
+    });
+    assert!(finished.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "it didn't wait");
+    drop(changed);
+    other.join().unwrap();
+    assert!(finished.recv().is_ok());
 }

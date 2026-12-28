@@ -365,7 +365,7 @@ pub fn step(cpu: &mut Cpu, view: &View, panel: &mut Panel) -> Vec<Action> {
     let sideways = |row: usize| matches!(view.rows.get(row).map(|row| &row.kind), Some(Kind::Choice { .. } | Kind::Slider { .. }));
     let mut event = Event([0; 128]);
     while unsafe { (video.poll_event)(&mut event) } {
-        video.convert(&mut event);
+        video.convert_overlay(&mut event);
         note_held(cpu, &event);
         match event.u32_at(0) {
             EVENT_QUIT => std::process::exit(0),

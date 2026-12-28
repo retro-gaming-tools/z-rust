@@ -6,8 +6,19 @@ use crate::host::gamepad;
 use crate::host::gl::{self, Cover, Gl};
 use crate::sys;
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::time::{Duration, Instant};
+
+/// SDL hints set before SDL starts. Relative mode (drags, and DOS games all the
+/// time) moves by the system's pointer speed and acceleration, not raw counts,
+/// which feel slow and sluggish. Text input stays on from the window's start
+/// (typed characters reach the game as WM_CHAR), which on a Steam Deck in game
+/// mode would show Steam's on-screen keyboard over the game: SDL's text input
+/// shows the screen keyboard on some platforms, so it is switched off.
+const SDL_HINTS: [(&CStr, &CStr); 2] = [
+    (c"SDL_MOUSE_RELATIVE_SYSTEM_SCALE", c"1"),
+    (c"SDL_ENABLE_SCREEN_KEYBOARD", c"0"),
+];
 
 mod dialog;
 mod font;
@@ -118,6 +129,13 @@ struct GlScreen {
     /// The rows of the picture to fill the window with, top and count, while
     /// a Windows video plays between black bars; `None` shows it all.
     crop: Option<(c_int, c_int)>,
+    /// The size of the picture last shown: 640x480, or larger when a mod gave
+    /// the game a larger display. The window keeps its shape.
+    picture_size: (c_int, c_int),
+    part: gl::Part,
+    /// How a mod's larger screen is put together from the parts of the texture
+    /// shown, each enlarged once, straight to the window's size.
+    parts: Option<super::layout::Layout>,
     swap: unsafe extern "C" fn(Pointer) -> bool,
     size: unsafe extern "C" fn(Pointer, *mut c_int, *mut c_int) -> bool,
     size_in_pixels: unsafe extern "C" fn(Pointer, *mut c_int, *mut c_int) -> bool,
@@ -130,6 +148,8 @@ enum Picture {
     Texture(u32),
     /// Pixels: their size, OpenGL format and type.
     Pixels(*const c_void, c_int, c_int, u32, u32),
+    /// The same with 16-bit pixels, shown in parts.
+    Parts(*const c_void, c_int, c_int, super::layout::Layout),
     /// What was shown last.
     Last,
 }
@@ -146,6 +166,9 @@ impl GlScreen {
         let create_surface: unsafe extern "C" fn(c_int, c_int, u32) -> Pointer = symbol(library, "SDL_CreateSurface");
         let software_renderer: unsafe extern "C" fn(Pointer) -> Pointer = symbol(library, "SDL_CreateSoftwareRenderer");
         let context = create_context(window);
+        // Mesa's llvmpipe can put in its own fault handlers, which only print
+        // "Segmentation fault": the runtime's crash report takes them back.
+        crate::sys::catch_faults();
         if context.is_null() {
             println!("no OpenGL 3.3 here, so the processor draws");
             return None;
@@ -159,8 +182,8 @@ impl GlScreen {
                 return None;
             }
             println!("OpenGL {version} on {renderer}");
-            let cover = match Cover::new(&gl) {
-                Ok(cover) => cover,
+            let (cover, part) = match Cover::new(&gl).and_then(|cover| Ok((cover, gl::Part::new(&gl)?))) {
+                Ok(programs) => programs,
                 Err(problem) => {
                     println!("OpenGL can't be used, so the processor draws: {problem}");
                     return None;
@@ -188,6 +211,9 @@ impl GlScreen {
                 hud_texture,
                 hud_shown: false,
                 crop: None,
+                picture_size: (WIDTH, HEIGHT),
+                part,
+                parts: None,
                 swap: symbol(library, "SDL_GL_SwapWindow"),
                 size: symbol(library, "SDL_GetWindowSize"),
                 size_in_pixels: symbol(library, "SDL_GetWindowSizeInPixels"),
@@ -210,9 +236,19 @@ impl GlScreen {
 
     /// Where the picture is in a window of this size: x, y, width and height.
     fn area(&self, window: Pointer, in_pixels: bool) -> (c_int, c_int, c_int, c_int) {
+        self.area_for(window, in_pixels, self.picture_size)
+    }
+
+    /// Where the runtime's menus and dialogs are, which are laid out at
+    /// 640x480 and keep that shape over a wider picture.
+    fn overlay_area(&self, window: Pointer, in_pixels: bool) -> (c_int, c_int, c_int, c_int) {
+        self.area_for(window, in_pixels, (WIDTH, HEIGHT))
+    }
+
+    fn area_for(&self, window: Pointer, in_pixels: bool, shape: (c_int, c_int)) -> (c_int, c_int, c_int, c_int) {
         let (mut width, mut height) = (0, 0);
         unsafe { (if in_pixels { self.size_in_pixels } else { self.size })(window, &mut width, &mut height) };
-        gl::letterbox((width, height), (WIDTH, HEIGHT))
+        gl::letterbox((width, height), shape)
     }
 }
 
@@ -232,6 +268,10 @@ pub struct Video {
     /// Draws to the window, or with OpenGL to the surface that goes over the picture.
     renderer: Pointer,
     texture: Pointer,
+    /// The size of `texture`, which follows the picture's without OpenGL.
+    texture_size: (c_int, c_int),
+    destroy_texture: unsafe extern "C" fn(Pointer),
+    set_logical: unsafe extern "C" fn(Pointer, c_int, c_int, c_int) -> bool,
     gl: Option<GlScreen>,
     last_present: Instant,
     /// The last frame shown: whether it was Glide's, and its swap or flip count.
@@ -301,11 +341,10 @@ impl Video {
             let set_logical: unsafe extern "C" fn(Pointer, c_int, c_int, c_int) -> bool = symbol(library, "SDL_SetRenderLogicalPresentation");
             let create_texture: unsafe extern "C" fn(Pointer, u32, c_int, c_int, c_int) -> Pointer = symbol(library, "SDL_CreateTexture");
             let hide_cursor: unsafe extern "C" fn() -> bool = symbol(library, "SDL_HideCursor");
-            // Relative mode (drags, and DOS games all the time) moves by the
-            // system's pointer speed and acceleration, not raw counts, which
-            // feel slow and sluggish.
             let set_hint: unsafe extern "C" fn(*const c_char, *const c_char) -> bool = symbol(library, "SDL_SetHint");
-            set_hint(c"SDL_MOUSE_RELATIVE_SYSTEM_SCALE".as_ptr(), c"1".as_ptr());
+            for (name, value) in SDL_HINTS {
+                set_hint(name.as_ptr(), value.as_ptr());
+            }
             if !init(INIT_VIDEO) {
                 return None;
             }
@@ -386,6 +425,9 @@ impl Video {
                 window,
                 renderer,
                 texture,
+                texture_size: (WIDTH, HEIGHT),
+                destroy_texture: symbol(library, "SDL_DestroyTexture"),
+                set_logical,
                 gl,
                 last_present: Instant::now(),
                 shown_frame: None,
@@ -493,6 +535,15 @@ impl Video {
 
     /// Turns a mouse event's window position into the game's.
     fn convert(&self, event: &mut Event) {
+        self.convert_in(event, false);
+    }
+
+    /// The same for the runtime's menus and dialogs, laid out at 640x480.
+    fn convert_overlay(&self, event: &mut Event) {
+        self.convert_in(event, true);
+    }
+
+    fn convert_in(&self, event: &mut Event, overlay: bool) {
         let Some(screen) = self.gl.as_ref() else {
             unsafe { (self.convert_coordinates)(self.renderer, event) };
             return;
@@ -501,8 +552,12 @@ impl Video {
         if !matches!(kind, EVENT_MOUSE_MOTION | EVENT_MOUSE_BUTTON_DOWN | EVENT_MOUSE_BUTTON_UP) {
             return;
         }
-        let (x, y, width, height) = screen.area(self.window, false);
-        let (across, down) = (WIDTH as f32 / width as f32, HEIGHT as f32 / height as f32);
+        let (shape, (x, y, width, height)) = if overlay {
+            ((WIDTH, HEIGHT), screen.overlay_area(self.window, false))
+        } else {
+            (screen.picture_size, screen.area(self.window, false))
+        };
+        let (across, down) = (shape.0 as f32 / width as f32, shape.1 as f32 / height as f32);
         event.set_f32(28, (event.f32_at(28) - x as f32) * across);
         event.set_f32(32, (event.f32_at(32) - y as f32) * down);
         if kind == EVENT_MOUSE_MOTION {
@@ -519,7 +574,8 @@ impl Video {
             return (window_x, window_y);
         };
         let (left, top, width, height) = screen.area(self.window, false);
-        (left as f32 + x * width as f32 / WIDTH as f32, top as f32 + y * height as f32 / HEIGHT as f32)
+        let (shape_width, shape_height) = screen.picture_size;
+        (left as f32 + x * width as f32 / shape_width as f32, top as f32 + y * height as f32 / shape_height as f32)
     }
 
     /// Empties the surface that goes over the picture, for new drawing.
@@ -564,11 +620,24 @@ impl Video {
         screen.overlay_shown = overlay;
         unsafe {
             match picture {
-                Picture::Texture(texture) => screen.shown = texture,
+                Picture::Texture(texture) => {
+                    screen.shown = texture;
+                    screen.picture_size = (WIDTH, HEIGHT);
+                    screen.parts = None;
+                }
                 Picture::Pixels(pixels, width, height, format, kind) => {
                     (gl.bind_texture)(gl::TEXTURE_2D, screen.frame);
                     (gl.tex_image)(gl::TEXTURE_2D, 0, gl::RGB8 as i32, width, height, 0, format, kind, pixels);
                     screen.shown = screen.frame;
+                    screen.picture_size = (width, height);
+                    screen.parts = None;
+                }
+                Picture::Parts(pixels, width, height, layout) => {
+                    (gl.bind_texture)(gl::TEXTURE_2D, screen.frame);
+                    (gl.tex_image)(gl::TEXTURE_2D, 0, gl::RGB8 as i32, width, height, 0, gl::RGB, gl::UNSIGNED_SHORT_5_6_5, pixels);
+                    screen.shown = screen.frame;
+                    screen.picture_size = (layout.size.0 as c_int, layout.size.1 as c_int);
+                    screen.parts = Some(layout);
                 }
                 Picture::Last => {}
             }
@@ -598,10 +667,21 @@ impl Video {
                 (gl.disable)(gl::SCISSOR_TEST);
             }
             (gl.viewport)(x, y, width, height);
-            if screen.shown != 0 && crop.is_none() {
+            if let Some(layout) = screen.parts.as_ref().filter(|_| screen.shown != 0) {
+                // The first part lies on top, so it's drawn last.
+                for piece in layout.pieces.iter().rev() {
+                    let (left, top, part_width, part_height) = layout.in_window(&piece.to, (x, y, width, height));
+                    let from = [piece.from.x as f32, piece.from.y as f32, piece.from.width as f32, piece.from.height as f32];
+                    // OpenGL counts the window's rows from the bottom.
+                    screen.part.draw(gl, screen.cover.array, screen.shown, from, (left, window_height - top - part_height, part_width, part_height));
+                }
+            } else if screen.shown != 0 && crop.is_none() {
                 screen.cover.draw(gl, screen.shown, true, false);
             }
             if overlay {
+                // Menus and dialogs keep the 640x480 shape over a wider picture.
+                let (x, y, width, height) = screen.overlay_area(self.window, true);
+                (gl.viewport)(x, y, width, height);
                 (screen.flush)(self.renderer);
                 let pixels = *((screen.surface as *const u8).add(SURFACE_PIXELS) as *const *const c_void);
                 (gl.bind_texture)(gl::TEXTURE_2D, screen.overlay);
@@ -677,7 +757,8 @@ impl Video {
 /// movement instead.
 pub fn set_cursor(cpu: &mut Cpu, x: u32, y: u32) {
     let old = cpu.host.pointer;
-    let new = (x.min(639), y.min(479));
+    let (width, height) = crate::host::ddraw::picture_size(cpu);
+    let new = (x.min(width - 1), y.min(height - 1));
     cpu.host.pointer = new;
     // DirectInput reports the mouse's own movement, never a jump made by
     // `SetCursorPos`: Z centres the cursor on a right press, and counting
@@ -947,7 +1028,8 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
                 video.remainder = (dx.fract(), dy.fract());
             }
             let (x, y) = cpu.host.pointer;
-            let (x, y) = ((x as f32 + dx.trunc()).clamp(0.0, 639.0) as u32, (y as f32 + dy.trunc()).clamp(0.0, 479.0) as u32);
+            let (width, height) = crate::host::ddraw::picture_size(cpu);
+            let (x, y) = ((x as f32 + dx.trunc()).clamp(0.0, (width - 1) as f32) as u32, (y as f32 + dy.trunc()).clamp(0.0, (height - 1) as f32) as u32);
             cpu.host.pointer = (x, y);
             let held = held_keys(cpu);
             cpu.host.post((WM_MOUSEMOVE, held, x | (y << 16)));
@@ -1165,8 +1247,11 @@ pub fn pump(cpu: &mut Cpu) {
             let from_processor = crate::host::glide::front(cpu)
                 .map(|(width, height, pixels)| Picture::Pixels(pixels.as_ptr() as *const c_void, width as c_int, height as c_int, gl::BGRA, gl::UNSIGNED_BYTE));
             let picture = from_card.or(from_processor).or_else(|| {
-                let (pixels, _) = crate::host::ddraw::frame_for_window(cpu)?;
-                Some(Picture::Pixels(pixels as *const c_void, WIDTH, HEIGHT, gl::RGB, gl::UNSIGNED_SHORT_5_6_5))
+                if let Some((pixels, width, height, layout)) = crate::host::ddraw::parts_for_window(cpu) {
+                    return Some(Picture::Parts(pixels as *const c_void, width as c_int, height as c_int, layout));
+                }
+                let (pixels, width, height) = crate::host::ddraw::frame_for_window(cpu)?;
+                Some(Picture::Pixels(pixels as *const c_void, width as c_int, height as c_int, gl::RGB, gl::UNSIGNED_SHORT_5_6_5))
             });
             if let Some(screen) = video.gl.as_mut() {
                 screen.crop = crate::host::ddraw::video_bar(cpu).map(|bar| {
@@ -1191,12 +1276,19 @@ pub fn pump(cpu: &mut Cpu) {
             return;
         }
         let frame = match crate::host::glide::front(cpu) {
-            Some((width, _, pixels)) => Some((pixels.as_ptr() as *const c_void, width as c_int * 4)),
-            None => crate::host::ddraw::frame_for_window(cpu).map(|(pixels, pitch)| (pixels as *const c_void, pitch as c_int)),
+            Some((width, _, pixels)) => Some((pixels.as_ptr() as *const c_void, width as c_int * 4, (WIDTH, HEIGHT))),
+            None => crate::host::ddraw::frame_for_window(cpu).map(|(pixels, width, height)| (pixels as *const c_void, width as c_int * 2, (width as c_int, height as c_int))),
         };
-        if let Some((pixels, pitch)) = frame {
+        if let Some((pixels, pitch, size)) = frame {
             let started = Instant::now();
             unsafe {
+                // A larger picture than the last needs a texture its size.
+                if size != video.texture_size {
+                    (video.destroy_texture)(video.texture);
+                    video.texture = (video.create_texture)(video.renderer, PIXELFORMAT_RGB565, TEXTUREACCESS_STREAMING, size.0, size.1);
+                    (video.set_logical)(video.renderer, size.0, size.1, LOGICAL_LETTERBOX);
+                    video.texture_size = size;
+                }
                 (video.update_texture)(video.texture, std::ptr::null(), pixels, pitch);
                 // The bars beside the picture take the draw colour, which the
                 // frame counter leaves white.
@@ -1220,6 +1312,14 @@ mod tests {
     /// The characters the game got in WM_CHAR, in order.
     fn typed(cpu: &Cpu) -> String {
         cpu.host.messages.iter().filter(|m| m.0 == WM_CHAR).map(|m| char::from_u32(m.1).unwrap_or('?')).collect()
+    }
+
+    #[test]
+    fn text_input_never_shows_the_screen_keyboard() {
+        // Text input is on for the whole game; on a Steam Deck in game mode SDL
+        // would show Steam's keyboard over the game when the window opens.
+        let hint = SDL_HINTS.iter().find(|(name, _)| name.to_bytes() == b"SDL_ENABLE_SCREEN_KEYBOARD");
+        assert_eq!(hint.map(|(_, value)| value.to_bytes()), Some(&b"0"[..]));
     }
 
     #[test]

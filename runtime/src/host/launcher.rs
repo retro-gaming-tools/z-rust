@@ -92,9 +92,15 @@ const IRON_LAMPS: [f32; 2] = [MARGIN + 15.0, WIDTH - MARGIN - 16.0];
 const IRON_LAMP_RADIUS: f32 = 7.0;
 
 /// The font the header is written in: the usual one, or the small one when that doesn't fit.
-fn header_font(title: &str, version: &str) -> &'static font::Font {
-    let characters = title.chars().count() + " - RUST - ".len() + version.chars().count();
+fn header_font(title: &str, rest: &str) -> &'static font::Font {
+    let characters = title.chars().count() + rest.chars().count();
     if characters as f32 * font::NORMAL.width <= HEADER_ROOM { &font::NORMAL } else { &font::SMALL }
+}
+
+/// What follows the title in the header: ` - RUST - version`, but ` - RUST` alone in the pictures
+/// of the README (`snapshot`), so that a release doesn't make them stale (user, 2026-12-20).
+fn header_rest(version: &str, picture: bool) -> String {
+    if picture { " - RUST".to_string() } else { format!(" - RUST - {version}") }
 }
 const FRAME_MILLISECONDS: u32 = 16;
 const FIRST_SCALE: u32 = 1;
@@ -229,6 +235,8 @@ enum Row {
     /// Picks the disc of an installed DOS copy, which the game reads as its CD drive.
     Disc,
     Scale,
+    /// The picture's size, for a mod that shows more of the map (Z's Windows version).
+    Resolution,
     /// Whether the graphics card or the processor draws Glide.
     Drawing,
     Display,
@@ -768,8 +776,8 @@ impl Sdl {
     /// The line reads `TITLE - RUST - version` in every port.
     fn header(&self, title: &str, version: &str) {
         let theme = theme();
-        let rest = format!(" - RUST - {version}");
-        let header_font = header_font(title, version);
+        let rest = header_rest(version, TAKING_PICTURE.load(std::sync::atomic::Ordering::Relaxed));
+        let header_font = header_font(title, &rest);
         let width = header_font.text_width(title) + header_font.text_width(&rest);
         let left = (WIDTH - width) / 2.0;
         if theme.metal {
@@ -1178,6 +1186,7 @@ fn apply_saved(game: &Game, settings: &mut Settings, text: &str, arguments: &[St
             "disc" if settings.disc.is_empty() => settings.disc = value.trim().to_string(),
             "soundfont" if !given("--soundfont=") => settings.soundfont = value.trim().to_string(),
             "scale" => settings.scale = value.trim().parse().unwrap_or(settings.scale).clamp(FIRST_SCALE, LAST_SCALE),
+            "resolution" if !given("--resolution=") => settings.resolution = loader::size_from(value).unwrap_or((0, 0)),
             "fullscreen" => settings.fullscreen = value.trim() == "1",
             "vsync" if !given("--vsync=") => settings.vsync = value.trim() != "0",
             "skip_launcher" => settings.skip_launcher = value.trim() == "1",
@@ -1206,6 +1215,9 @@ fn apply_saved(game: &Game, settings: &mut Settings, text: &str, arguments: &[St
 /// The settings file's text.
 fn settings_text(game: &Game, settings: &Settings) -> String {
     let mut text = format!("{SETTINGS_HEADER}folder={}\nscale={}\nfullscreen={}\nvsync={}\n", absolute(&settings.folder), settings.scale, settings.fullscreen as u8, settings.vsync as u8);
+    if settings.resolution != (0, 0) {
+        text.push_str(&format!("resolution={}x{}\n", settings.resolution.0, settings.resolution.1));
+    }
     if !settings.disc.is_empty() {
         text.push_str(&format!("disc={}\n", absolute(&settings.disc)));
     }
@@ -1310,6 +1322,50 @@ fn tabs(game: &Game, settings: &Settings) -> Vec<Tab> {
     shown
 }
 
+/// The sizes the Resolution row offers, all 4:3; (0, 0) is the original's 640x480. The mod
+/// `hires` takes more, by `--resolution=`.
+const RESOLUTIONS: [(u32, u32); 4] = [(0, 0), (800, 600), (960, 720), (1280, 960)];
+const RESOLUTION_HINT: &str = "Larger shows more of the map";
+/// The DOS version's sizes, both its own: (0, 0) is the 640x400 it starts with. The mod
+/// `lines_dos` sets the other.
+const RESOLUTIONS_DOS: [(u32, u32); 2] = [(0, 0), (640, 480)];
+const RESOLUTION_HINT_DOS: &str = "480 lines show more of the map";
+
+/// The size a version uses for the one chosen. One setting serves both versions: a larger size
+/// chosen for the Windows version is the DOS version's 640x480, and 640x480 is the Windows
+/// version's original.
+fn used_resolution(size: (u32, u32), dos: bool) -> (u32, u32) {
+    match (size, dos) {
+        ((0, 0), true) => (640, 400),
+        (_, true) => (640, 480),
+        ((0, 0), false) => (640, 480),
+        (size, false) => size,
+    }
+}
+
+/// The resolution after `step` more, round and round.
+fn next_resolution(size: (u32, u32), step: i32, dos: bool) -> (u32, u32) {
+    let offered: &[(u32, u32)] = if dos { &RESOLUTIONS_DOS } else { &RESOLUTIONS };
+    let used = used_resolution(size, dos);
+    let at = offered.iter().position(|size| used_resolution(*size, dos) == used).unwrap_or(0) as i32;
+    offered[(at + if step == 0 { 1 } else { step }).rem_euclid(offered.len() as i32) as usize]
+}
+
+/// Whether the chosen game is the DOS version, which has sizes of its own. Remembered for the
+/// last folder asked about, as `installed` is: a disc image has to be opened for it.
+fn dos_version(folder: &str) -> bool {
+    static LAST: Mutex<Option<(String, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    match &*last {
+        Some((known, answer)) if known == folder => *answer,
+        _ => {
+            let answer = recognised_version(folder).is_some_and(|version| version.starts_with("DOS"));
+            *last = Some((folder.to_string(), answer));
+            answer
+        }
+    }
+}
+
 /// Start and Quit, the last rows of every tab.
 const FOOTER_ROWS: usize = 2;
 
@@ -1348,6 +1404,7 @@ fn rows(game: &Game, settings: &Settings, tab: Tab) -> Vec<Row> {
                 // Only Glide is drawn by the runtime, so only it can go to the graphics card.
                 rows.push(Row::Drawing);
             }
+            rows.push(Row::Resolution);
             rows.push(Row::Display);
             if game.renderers.len() > 1 {
                 rows.push(Row::Renderer);
@@ -1422,6 +1479,7 @@ fn label_of(game: &Game, row: Row) -> &'static str {
         Row::Folder => "Choose folder...",
         Row::File => "Choose a disc image or game file",
         Row::Scale => "3D resolution",
+        Row::Resolution => "Resolution",
         Row::Drawing => "3D drawn by",
         Row::Disc => "CD",
         Row::Bank => BANK_LABEL,
@@ -1480,7 +1538,6 @@ fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), wa
     if tab == Tab::Main {
         draw_info(sdl, settings, status);
     }
-    let keys = hotkeys::all();
     for (index, row) in all.iter().enumerate() {
         let area = row_area(&all, index, tab);
         let [x, top, width, height] = area;
@@ -1492,62 +1549,79 @@ fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), wa
         let left = MARGIN + 4.0;
         let label = label_of(game, *row);
         let centred = x + (width - text_font.text_width(label)) / 2.0;
+        // What is greyed out has nothing to choose: its label and value are dim.
+        let greyed = match row {
+            Row::SkipLauncher => !status.1,
+            Row::Scale | Row::Drawing => fixed_resolution(game, settings),
+            _ => false,
+        };
+        let right = right_text(game, settings, status, *row, waiting && index == selected);
         match row {
-            Row::Folder | Row::File => sdl.write_row(left, line, label, theme().text),
-            Row::Disc => {
-                sdl.write_row(left, line, label, theme().text);
-                let (value, colour) = match found_disc(game, &settings.disc) {
-                    Ok(place) => (disc_name(&place), theme().value),
-                    Err(_) => ("Choose disc image...".to_string(), theme().bad),
-                };
-                sdl.write_right(line, &value, colour);
-            }
-            Row::Bank => {
-                sdl.write_row(left, line, label, theme().text);
-                let (value, there) = bank_value(&settings.soundfont);
-                sdl.write_right(line, &value, if there { theme().value } else { theme().bad });
-            }
-            Row::SkipLauncher if !status.1 => {
-                // Offered only once the game folder checks out.
-                sdl.write_row(left, line, label, theme().dim);
-                sdl.write_right(line, "Off", theme().dim);
-            }
-            Row::Hotkey(hotkey) => {
-                sdl.write_row(left, line, label, theme().text);
-                let value = if waiting && index == selected { HOTKEY_WAITING.to_string() } else { hotkeys::display_name(keys[*hotkey]) };
-                sdl.write_right(line, &value, theme().value);
-            }
-            Row::Scale if fixed_resolution(game, settings) => {
-                // Greyed out, with no arrows: there's nothing to choose.
-                sdl.write_row(left, line, label, theme().dim);
-                sdl.write_right(line, "640 x 480", theme().dim);
-            }
-            Row::Drawing if fixed_resolution(game, settings) => {
-                // The game's own software renderer runs on the processor.
-                sdl.write_row(left, line, label, theme().dim);
-                sdl.write_right(line, "CPU", theme().dim);
-            }
             Row::HotkeysReset => sdl.write_row(centred, line, label, theme().text),
             Row::Quit => sdl.write(centred, line, label, theme().text),
             Row::Start => sdl.write(centred, line, label, if status.1 { theme().good } else { theme().dim }),
             _ => {
-                sdl.write_row(left, line, label, theme().text);
-                sdl.write_right(line, &value_text(game, *row, settings).unwrap_or_default(), theme().value);
+                sdl.write_row(left, line, label, if greyed { theme().dim } else { theme().text });
+                if let Some(right) = right {
+                    // A disc or a music bank that can't be found shows in the warning colour.
+                    let missing = match row {
+                        Row::Disc => found_disc(game, &settings.disc).is_err(),
+                        Row::Bank => !bank_value(&settings.soundfont).1,
+                        _ => false,
+                    };
+                    let colour = if greyed { theme().dim } else if missing { theme().bad } else { theme().value };
+                    sdl.write_right(line, &right, colour);
+                }
             }
         }
     }
-    // A warning takes the place of the two hint lines, which are the least needed.
-    let lines = match warning {
-        Some([first, second]) => [(first.as_str(), theme().value), (second.as_str(), theme().value)],
-        None if tab == Tab::Hotkeys && waiting => [(HOTKEY_WAITING_HINT[0], theme().value), (HOTKEY_WAITING_HINT[1], theme().dim)],
-        None if tab == Tab::Hotkeys => [(HOTKEY_HINT[0], theme().dim), (HOTKEY_HINT[1], theme().dim)],
+    for (index, (text, colour)) in footer_lines(game, settings, status, warning, tab, all.get(selected).copied(), waiting).iter().enumerate() {
+        // Between the last row and the frame's inner edge, clear of the gold (user, 2026-11-30).
+        sdl.write_small((WIDTH - font::SMALL.text_width(text)) / 2.0, HEIGHT - 33.0 + index as f32 * 10.0, text, *colour);
+    }
+    if !TAKING_PICTURE.load(std::sync::atomic::Ordering::Relaxed) {
+        unsafe { (sdl.present)(sdl.renderer) };
+    }
+}
+
+/// What a row shows at its right, between its arrows or as its value: what `draw` writes there,
+/// and what `fingerprint` lists. `waiting_here` is a hotkey row that awaits its new key.
+fn right_text(game: &Game, settings: &Settings, status: &(String, bool), row: Row, waiting_here: bool) -> Option<String> {
+    match row {
+        Row::Disc => Some(match found_disc(game, &settings.disc) {
+            Ok(place) => disc_name(&place),
+            Err(_) => "Choose disc image...".to_string(),
+        }),
+        Row::Bank => Some(bank_value(&settings.soundfont).0),
+        // Offered only once the game folder checks out.
+        Row::SkipLauncher if !status.1 => Some("Off".to_string()),
+        Row::Hotkey(_) if waiting_here => Some(HOTKEY_WAITING.to_string()),
+        Row::Hotkey(hotkey) => Some(hotkeys::display_name(hotkeys::all()[hotkey])),
+        // Greyed out, with no arrows: there's nothing to choose.
+        Row::Scale if fixed_resolution(game, settings) => Some("640 x 480".to_string()),
+        // The game's own software renderer runs on the processor.
+        Row::Drawing if fixed_resolution(game, settings) => Some("CPU".to_string()),
+        _ => value_text(game, row, settings),
+    }
+}
+
+/// The two lines under the footer. A warning takes the place of the hints, which are the least
+/// needed. `chosen` is the row that's selected, which has a hint of its own for the music bank.
+fn footer_lines(game: &Game, settings: &Settings, status: &(String, bool), warning: &Option<[String; 2]>, tab: Tab, chosen: Option<Row>, waiting: bool) -> [(String, (u8, u8, u8)); 2] {
+    let theme = theme();
+    let (first, second) = match warning {
+        Some([first, second]) => ((first.clone(), theme.value), (second.clone(), theme.value)),
+        None if tab == Tab::Hotkeys && waiting => ((HOTKEY_WAITING_HINT[0].to_string(), theme.value), (HOTKEY_WAITING_HINT[1].to_string(), theme.dim)),
+        None if tab == Tab::Hotkeys => ((HOTKEY_HINT[0].to_string(), theme.dim), (HOTKEY_HINT[1].to_string(), theme.dim)),
         None if tab == Tab::Main => {
             let keys = if !status.1 { message::PROBLEM_HINT } else { "Arrows/d-pad, Enter/A, Esc to quit" };
-            [("Drop a disc image or folder here", theme().dim), (keys, theme().dim)]
+            (("Drop a disc image or folder here".to_string(), theme.dim), (keys.to_string(), theme.dim))
         }
         None => {
-            let hint = if all.get(selected) == Some(&Row::Bank) {
+            let hint = if chosen == Some(Row::Bank) {
                 BANK_HINT
+            } else if chosen == Some(Row::Resolution) {
+                if dos_version(&settings.folder) { RESOLUTION_HINT_DOS } else { RESOLUTION_HINT }
             } else if tab == Tab::Graphics && fixed_resolution(game, settings) {
                 "Software draws 3D at 640 x 480"
             } else if tab == Tab::Graphics && settings.processor && settings.scale >= 4 {
@@ -1558,16 +1632,32 @@ fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), wa
             } else {
                 TAB_HINT[0]
             };
-            [(hint, theme().dim), (TAB_HINT[1], theme().dim)]
+            ((hint.to_string(), theme.dim), (TAB_HINT[1].to_string(), theme.dim))
         }
     };
-    for (index, (text, colour)) in lines.iter().enumerate() {
-        // Between the last row and the frame's inner edge, clear of the gold (user, 2026-11-30).
-        sdl.write_small((WIDTH - font::SMALL.text_width(text)) / 2.0, HEIGHT - 33.0 + index as f32 * 10.0, text, *colour);
+    [first, second]
+}
+
+/// A text of what a tab's picture shows, saved beside it as `NAME.txt` and kept in the README's
+/// `release/launcher-rows/` folder: one line per row (label, then its right side) and per
+/// footer line, and for the main tab the tabs, the status and the theme. It has no version: the
+/// picture doesn't either. `./port check` compares it with a fresh one, so a picture that no
+/// longer shows the launcher is found (`tools/check-launcher-pictures.py`). The game folder's
+/// path is left out, as it differs from run to run.
+fn fingerprint(game: &Game, settings: &Settings, status: &(String, bool), warning: &Option<[String; 2]>, tab: Tab, tabs: &[Tab], selected: usize, waiting: bool) -> String {
+    let all = rows(game, settings, tab);
+    let mut text = format!("tab: {}\n", tab.label());
+    if tab == Tab::Main {
+        text += &format!("title: {}\ntabs: {}\nstatus: {}\ntheme: {}\n", game.title.to_uppercase(), tabs.iter().map(|tab| tab.label()).collect::<Vec<_>>().join(", "), status.0, game.theme);
     }
-    if !TAKING_PICTURE.load(std::sync::atomic::Ordering::Relaxed) {
-        unsafe { (sdl.present)(sdl.renderer) };
+    for (index, row) in all.iter().enumerate() {
+        let right = right_text(game, settings, status, *row, waiting && index == selected).unwrap_or_default();
+        text += &format!("row: {} | {}\n", label_of(game, *row), right);
     }
+    for (line, _) in footer_lines(game, settings, status, warning, tab, all.get(selected).copied(), waiting) {
+        text += &format!("footer: {line}\n");
+    }
+    text
 }
 
 /// Set while `snapshot` draws, so the drawing stays in the renderer to be read.
@@ -1580,6 +1670,14 @@ static TAKING_PICTURE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 pub fn snapshot(game: &Game, settings: &Settings) {
     let Ok(script) = std::env::var("RECOMP_SCRIPT") else { return };
     let Some(name) = script.split_whitespace().find_map(|step| step.strip_prefix("launcher:")) else { return };
+    // The texts of an earlier run go, so that a tab the launcher no longer has leaves none.
+    let out = std::env::var("RECOMP_OUT").unwrap_or_else(|_| ".".to_string());
+    for entry in std::fs::read_dir(&out).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().to_string();
+        if file.starts_with(name) && file.ends_with(".txt") && file.get(name.len()..name.len() + 1).is_none_or(|next| next == "." || next == "-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     let _ = THEME.set(Theme::parse(game.theme));
     let Some(sdl) = Sdl::open(game) else {
         println!("no window for the launcher's picture");
@@ -1592,10 +1690,13 @@ pub fn snapshot(game: &Game, settings: &Settings) {
     let picture_of = |name: &str, tab: Tab, waiting: bool| {
         let all = rows(game, settings, tab);
         let start = all.iter().position(|row| *row == Row::Start).unwrap_or(0);
+        let status = game_status(game, settings);
         TAKING_PICTURE.store(true, std::sync::atomic::Ordering::Relaxed);
-        draw(&sdl, game, settings, &game_status(game, settings), &warning, start, tab, &tab_list, waiting);
+        draw(&sdl, game, settings, &status, &warning, start, tab, &tab_list, waiting);
         TAKING_PICTURE.store(false, std::sync::atomic::Ordering::Relaxed);
         save_picture(&sdl, name);
+        let text = fingerprint(game, settings, &status, &warning, tab, &tab_list, start, waiting);
+        let _ = std::fs::write(format!("{out}/{name}.txt"), text);
     };
     picture_of(name, Tab::Main, false);
     // Each other tab too, as NAME-graphics.png and so on.
@@ -1647,6 +1748,10 @@ fn value_text(game: &Game, row: Row, settings: &Settings) -> Option<String> {
     let value = match row {
         Row::Scale if fixed_resolution(game, settings) => return None,
         Row::Scale => format!("{} x {}", 640 * settings.scale, 480 * settings.scale),
+        Row::Resolution => {
+            let (width, height) = used_resolution(settings.resolution, dos_version(&settings.folder));
+            format!("{width} x {height}")
+        }
         Row::Drawing if fixed_resolution(game, settings) => return None,
         // "Graphics card (OpenGL)" doesn't fit beside the label.
         Row::Drawing => (if settings.processor { "CPU" } else { "GPU (OpenGL)" }).to_string(),
@@ -1708,6 +1813,7 @@ fn change(sdl: &Sdl, game: &Game, row: Row, step: i32, settings: &mut Settings, 
             let next = settings.scale as i32 + if step == 0 { 1 } else { step };
             settings.scale = if next > LAST_SCALE as i32 { FIRST_SCALE } else if next < FIRST_SCALE as i32 { LAST_SCALE } else { next as u32 };
         }
+        Row::Resolution => settings.resolution = next_resolution(settings.resolution, step, dos_version(&settings.folder)),
         Row::Drawing if fixed_resolution(game, settings) => {}
         Row::Drawing => settings.processor = !settings.processor,
         Row::Display => settings.fullscreen = !settings.fullscreen,
@@ -2089,6 +2195,7 @@ mod tests {
             scale: 1,
             fullscreen: false,
             vsync: true,
+            resolution: (0, 0),
             processor: false,
             xdg: false,
             skip_launcher: false,
@@ -2109,6 +2216,59 @@ mod tests {
         let mut read = settings();
         apply_saved(&GAME, &mut read, &format!("soundfont={bank}\n"), &[], false);
         assert_eq!(read.soundfont, bank);
+    }
+
+    #[test]
+    fn the_resolution_is_saved_and_read_back() {
+        let mut chosen = settings();
+        // The original's size leaves no line, as a new install has none.
+        assert!(!settings_text(&GAME, &chosen).contains("resolution="));
+        chosen.resolution = (960, 720);
+        let text = settings_text(&GAME, &chosen);
+        assert!(text.contains("\nresolution=960x720\n"));
+        let mut read = settings();
+        apply_saved(&GAME, &mut read, &text, &[], false);
+        assert_eq!(read.resolution, (960, 720));
+        // The command line wins, and nonsense is the original's size.
+        read.resolution = (800, 600);
+        apply_saved(&GAME, &mut read, &text, &["--resolution=800x600".to_string()], false);
+        assert_eq!(read.resolution, (800, 600));
+        apply_saved(&GAME, &mut read, "resolution=big\n", &[], false);
+        assert_eq!(read.resolution, (0, 0));
+    }
+
+    #[test]
+    fn the_resolution_row_goes_through_every_size_both_ways() {
+        let mut size = (0, 0);
+        for expected in [(800, 600), (960, 720), (1280, 960), (0, 0)] {
+            size = next_resolution(size, 1, false);
+            assert_eq!(size, expected);
+        }
+        assert_eq!(next_resolution((0, 0), -1, false), (1280, 960));
+        assert_eq!(next_resolution((800, 600), 0, false), (960, 720));
+        assert!(rows(&GAME, &settings(), Tab::Graphics).contains(&Row::Resolution));
+        let mut chosen = settings();
+        assert_eq!(value_text(&GAME, Row::Resolution, &chosen).unwrap(), "< 640 x 480 >");
+        chosen.resolution = (1280, 960);
+        assert_eq!(value_text(&GAME, Row::Resolution, &chosen).unwrap(), "< 1280 x 960 >");
+        for hint in [RESOLUTION_HINT, RESOLUTION_HINT_DOS] {
+            assert!(font::SMALL.text_width(hint) <= WIDTH - 2.0 * MARGIN, "{hint:?}");
+        }
+    }
+
+    #[test]
+    fn the_dos_version_offers_its_own_two_sizes() {
+        for step in [1, -1, 0] {
+            assert_eq!(next_resolution((0, 0), step, true), (640, 480));
+            assert_eq!(next_resolution((640, 480), step, true), (0, 0));
+        }
+        assert_eq!(used_resolution((0, 0), true), (640, 400));
+        assert_eq!(used_resolution((640, 480), true), (640, 480));
+        // Chosen for the other version, with the same settings file.
+        assert_eq!(used_resolution((1280, 960), true), (640, 480));
+        assert_eq!(next_resolution((1280, 960), 1, true), (0, 0));
+        assert_eq!(used_resolution((640, 480), false), (640, 480));
+        assert_eq!(next_resolution((640, 480), 1, false), (800, 600));
     }
 
     #[test]
@@ -2189,13 +2349,65 @@ mod tests {
 
     #[test]
     fn header_is_never_cut_off() {
-        assert_eq!(header_font("INCUBATION", "0.6-beta").width, font::NORMAL.width);
+        let rest = |version| header_rest(version, false);
+        assert_eq!(header_font("INCUBATION", &rest("0.6-beta")).width, font::NORMAL.width);
         // 45 characters: too many for the usual font, so the small one.
-        assert_eq!(header_font("DRAKAN: ORDER OF THE FLAME", "0.1-alpha").width, font::SMALL.width);
+        assert_eq!(header_font("DRAKAN: ORDER OF THE FLAME", &rest("0.1-alpha")).width, font::SMALL.width);
         // The longest line the recompiler lets through still fits in the small font.
         let longest = "X".repeat(52 - " - RUST - ".len());
-        let font = header_font(&longest, "");
-        assert!(font.text_width(&longest) + font.text_width(" - RUST - ") <= HEADER_ROOM);
+        let font = header_font(&longest, &rest(""));
+        assert!(font.text_width(&longest) + font.text_width(&rest("")) <= HEADER_ROOM);
+    }
+
+    #[test]
+    fn picture_header_has_no_version() {
+        assert_eq!(header_rest("0.70-beta", false), " - RUST - 0.70-beta");
+        assert_eq!(header_rest("0.70-beta", true), " - RUST");
+        // Whatever the version, the picture's header is the same, so a release doesn't change it.
+        assert_eq!(header_rest("0.60-beta", true), header_rest("0.70-beta", true));
+        // The picture's header is shorter than the real one, so its font is never the smaller one.
+        let title = "DRAKAN: ORDER OF THE FLAME";
+        assert!(header_font(title, &header_rest("0.1", true)).width >= header_font(title, &header_rest("0.1", false)).width);
+    }
+
+    fn fingerprint_of(settings: &Settings, tab: Tab) -> String {
+        fingerprint(&GAME, settings, &(String::from("Found: test"), true), &None, tab, &tabs(&GAME, settings), 0, false)
+    }
+
+    #[test]
+    fn the_fingerprint_lists_every_row_of_every_tab_and_no_version() {
+        let chosen = settings();
+        for tab in tabs(&GAME, &chosen) {
+            let text = fingerprint_of(&chosen, tab);
+            let all = rows(&GAME, &chosen, tab);
+            let listed: Vec<&str> = text.lines().filter_map(|line| line.strip_prefix("row: ")).collect();
+            assert_eq!(listed.len(), all.len(), "{tab:?}");
+            for (line, row) in listed.iter().zip(&all) {
+                assert!(line.starts_with(label_of(&GAME, *row)), "{tab:?} {line}");
+            }
+            assert!(text.starts_with(&format!("tab: {}\n", tab.label())), "{tab:?}");
+            assert_eq!(text.lines().filter(|line| line.starts_with("footer: ")).count(), 2, "{tab:?}");
+            assert!(!text.contains(" - RUST"), "{tab:?} has the header with the version");
+        }
+        // The main tab also has what decides the look: the tabs, the status and the theme.
+        let main = fingerprint_of(&chosen, Tab::Main);
+        assert!(main.contains("tabs: Main, ") && main.contains("status: Found: test\n") && main.contains("theme: ") && main.contains("title: TEST\n"));
+    }
+
+    #[test]
+    fn the_fingerprint_changes_with_a_value_or_the_hint() {
+        let mut chosen = settings();
+        let before = fingerprint_of(&chosen, Tab::Graphics);
+        assert!(before.contains("row: VSync | < On >\n"));
+        chosen.vsync = !chosen.vsync;
+        let after = fingerprint_of(&chosen, Tab::Graphics);
+        assert!(after.contains("row: VSync | < Off >\n"));
+        assert_ne!(before, after);
+        // The row with a hotkey's key waiting differs from the one that doesn't.
+        let status = (String::new(), true);
+        let waiting = fingerprint(&GAME, &chosen, &status, &None, Tab::Hotkeys, &tabs(&GAME, &chosen), 0, true);
+        let idle = fingerprint(&GAME, &chosen, &status, &None, Tab::Hotkeys, &tabs(&GAME, &chosen), 0, false);
+        assert!(waiting.contains(HOTKEY_WAITING) && !idle.contains(HOTKEY_WAITING));
     }
 
     #[test]
@@ -2204,7 +2416,7 @@ mod tests {
         assert_eq!((IRON_BAR[0], IRON_BAR[2]), (row[0], row[2]));
         // Z's line, with a longer version than any so far, centred as `header` does.
         let (title, rest) = ("Z", " - RUST - 0.100-beta");
-        let font = header_font(title, "0.100-beta");
+        let font = header_font(title, rest);
         let width = font.text_width(title) + font.text_width(rest);
         let left = (WIDTH - width) / 2.0;
         assert!(left > IRON_LAMPS[0] + IRON_LAMP_RADIUS + 4.0, "{left}");

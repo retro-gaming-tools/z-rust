@@ -700,6 +700,16 @@ pub fn control(cpu: &mut Cpu, window: u32, id: u32) -> u32 {
     open_mut(cpu, window).and_then(|open| open.items.iter().find(|item| item.id == id & 0xffff)).map_or(0, |item| item.window)
 }
 
+/// `GetWindowLong`: a control's number, which a game asks for to tell which
+/// slider a scroll message is about. The other values aren't simulated.
+pub fn long(cpu: &mut Cpu, window: u32, index: i32) -> u32 {
+    const ID: i32 = -12;
+    match index {
+        ID => item_mut(cpu, window).map_or(0, |item| item.id),
+        _ => 0,
+    }
+}
+
 /// `CheckRadioButton`: ticks one of the buttons numbered `first` to `last`.
 pub fn check_radio(cpu: &mut Cpu, window: u32, first: u32, last: u32, ticked: u32) -> u32 {
     let Some(open) = open_mut(cpu, window) else { return 0 };
@@ -871,5 +881,60 @@ pub fn print(cpu: &Cpu, id: u32) {
     for control in &template.controls {
         let [x, y, w, h] = control.place;
         println!("  {:#x} {} {:?} at {x},{y} {w}x{h} style {:#x}", control.id, control.class, control.text, control.style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::test_cpu;
+    use crate::host::user32::find_user;
+
+    const PROCEDURE: u32 = 0x40_1000;
+    /// Where the procedure below keeps the position of each slider, by its number.
+    const KEPT: u32 = 0x50_0000;
+    const NOTHING: u32 = 0xffff;
+    const GET_POSITION: u32 = 0x400;
+
+    fn slider(cpu: &mut Cpu, id: u32) -> Item {
+        let window = cpu.host.handle();
+        Item { window, id, class: Class::Slider, style: 0, text: String::new(), place: [0; 4], checked: false, disabled: false, hidden: false, low: 0, high: 15, at: 5, lines: Vec::new(), current: None }
+    }
+
+    /// As Z's Sound Control and Game Control do: the message names the slider by
+    /// its window, and the procedure asks Windows for the number of it.
+    fn procedure(cpu: &mut Cpu) {
+        let (window, message, moved) = (cpu.r32(cpu.esp + 4), cpu.r32(cpu.esp + 8), cpu.r32(cpu.esp + 16));
+        if message == WM_HSCROLL {
+            for argument in [-12i32 as u32, moved, 0] {
+                cpu.push(argument);
+            }
+            find_user("GetWindowLongA").unwrap()(cpu);
+            let id = cpu.eax;
+            let named = control(cpu, window, id);
+            let at = super::message(cpu, named, GET_POSITION, 0, 0);
+            cpu.w32(KEPT + id * 4, at);
+        }
+        cpu.esp += 20;
+        cpu.eax = 0;
+    }
+
+    #[test]
+    fn a_moved_slider_tells_the_game_which_one_it_is() {
+        let mut cpu = test_cpu();
+        cpu.esp = cpu.allocate(0x1000) + 0x1000;
+        cpu.functions.insert(PROCEDURE, procedure);
+        let window = cpu.host.handle();
+        let items = vec![slider(&mut cpu, 0x405), slider(&mut cpu, 0x406)];
+        cpu.host.dialogs.push(Open { window, procedure: PROCEDURE, title: String::new(), items, result: None, waiting: Vec::new() });
+        for id in [0, 0x405, 0x406] {
+            cpu.w32(KEPT + id * 4, NOTHING);
+        }
+        let kept = |cpu: &Cpu| [0, 0x405, 0x406].map(|id| cpu.r32(KEPT + id * 4));
+
+        slide(&mut cpu, window, 1, 0);
+        assert_eq!(kept(&cpu), [NOTHING, NOTHING, 0], "the second slider was moved");
+        slide(&mut cpu, window, 0, 12);
+        assert_eq!(kept(&cpu), [NOTHING, 12, 0], "the first slider was moved");
     }
 }

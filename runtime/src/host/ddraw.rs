@@ -64,6 +64,12 @@ pub struct Draw {
     /// extra drawing passes: width, height and 8-bit pixels in the shown
     /// palette. Only scripts look at it so far (`wide:NAME`).
     pub wide: Option<(u32, u32, Vec<u8>)>,
+    /// How the window's picture is put together from a larger display that a
+    /// mod gave the game. `None`, or a mark that lapsed, shows the top left
+    /// 640x480 of the primary surface, which the game's other screens use.
+    pub layout: Option<super::layout::Layout>,
+    /// The flip count when the mod last drew a frame for `layout`.
+    pub layout_mark: u64,
 }
 
 impl Default for Draw {
@@ -85,6 +91,8 @@ impl Default for Draw {
             converted: Vec::new(),
             window_picture: None,
             wide: None,
+            layout: None,
+            layout_mark: 0,
         }
     }
 }
@@ -166,18 +174,23 @@ fn write_description(cpu: &mut Cpu, at: u32, surface: &Surface) {
     write_pixel_format(cpu, at + DESC_PIXEL_FORMAT, surface.bytes);
 }
 
+/// A surface with its pixels black, or 0 if the heap can't hold one of that size.
 fn new_surface(cpu: &mut Cpu, width: u32, height: u32) -> u32 {
     let vtable = cpu.host.draw.surface_vtable;
-    let at = object(cpu, vtable);
     let bytes = cpu.host.draw.depth / 8;
-    let size = width * height * bytes;
+    let size = width.checked_mul(height).and_then(|pixels| pixels.checked_mul(bytes)).unwrap_or(u32::MAX);
     let pixels = cpu.allocate(size);
+    if pixels == 0 {
+        return 0;
+    }
     cpu.fill(pixels, size, 0);
+    let at = object(cpu, vtable);
     cpu.host.draw.surfaces.insert(at, Surface { width, height, pixels, back: 0, key: 0, bytes });
     at
 }
 
 fn create_surface(cpu: &mut Cpu) -> u32 {
+    const DDERR_OUTOFMEMORY: u32 = 0x8007_000e;
     const FLAG_BACK_BUFFERS: u32 = 0x20;
     let (desc, out) = (cpu.arg(1), cpu.arg(2));
     let flags = cpu.r32(desc + 4);
@@ -188,6 +201,9 @@ fn create_surface(cpu: &mut Cpu) -> u32 {
         (width, height) = cpu.host.display;
     }
     let surface = new_surface(cpu, width, height);
+    if surface == 0 {
+        return DDERR_OUTOFMEMORY;
+    }
     if primary {
         cpu.host.draw.primary = surface;
         if flags & FLAG_BACK_BUFFERS != 0 {
@@ -372,27 +388,73 @@ fn enumerate_modes(cpu: &mut Cpu) -> u32 {
     DD_OK
 }
 
-/// The frame for the window, as 16-bit pixels: where they are, and the bytes a row.
-pub fn frame_for_window(cpu: &mut Cpu) -> Option<(*const u8, u32)> {
+/// The frame for the window, as 16-bit pixels with no gaps between rows:
+/// where they are, and its width and height: the top left 640x480 of the
+/// primary surface, or what `Draw::layout` makes of a larger one.
+pub fn frame_for_window(cpu: &mut Cpu) -> Option<(*const u8, u32, u32)> {
+    let (game_width, game_height) = (super::GAME_WIDTH as u32, super::GAME_HEIGHT as u32);
     // A DOS program's picture is what it drew in video memory.
     if cpu.host.timers.dos {
         let picture = super::vga::frame(cpu)?;
         cpu.host.draw.converted = picture;
-        return Some((cpu.host.draw.converted.as_ptr() as *const u8, super::GAME_WIDTH as u32 * 2));
+        return Some((cpu.host.draw.converted.as_ptr() as *const u8, game_width, game_height));
     }
     if let Some(picture) = &cpu.host.draw.window_picture {
-        return Some((picture.as_ptr() as *const u8, super::GAME_WIDTH as u32 * 2));
+        return Some((picture.as_ptr() as *const u8, game_width, game_height));
     }
     let surface = *cpu.host.draw.surfaces.get(&cpu.host.draw.primary)?;
-    if surface.bytes == 2 {
-        return Some((unsafe { cpu.memory.add(surface.pixels as usize) } as *const u8, surface.width * 2));
+    let (width, height) = (game_width.min(surface.width), game_height.min(surface.height));
+    if surface.bytes == 2 && width == surface.width {
+        return Some((unsafe { cpu.memory.add(surface.pixels as usize) } as *const u8, width, height));
     }
     let colors = shown_colors(cpu);
     let table: Vec<u16> = colors.iter().map(|c| (c[0] as u16 >> 3) << 11 | (c[1] as u16 >> 2) << 5 | c[2] as u16 >> 3).collect();
-    let indices = cpu.bytes(surface.pixels, surface.width * surface.height);
-    let converted: Vec<u16> = indices.iter().map(|&index| table[index as usize]).collect();
+    if let Some((size, indices)) = laid_out(cpu, &surface) {
+        cpu.host.draw.converted = indices.iter().map(|&index| table[index as usize]).collect();
+        return Some((cpu.host.draw.converted.as_ptr() as *const u8, size.0, size.1));
+    }
+    let mut converted = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        let row = surface.pixels + y * surface.width * surface.bytes;
+        if surface.bytes == 2 {
+            converted.extend((0..width).map(|x| cpu.r16(row + x * 2)));
+        } else {
+            converted.extend(cpu.bytes(row, width).iter().map(|&index| table[index as usize]));
+        }
+    }
     cpu.host.draw.converted = converted;
-    Some((cpu.host.draw.converted.as_ptr() as *const u8, surface.width * 2))
+    Some((cpu.host.draw.converted.as_ptr() as *const u8, width, height))
+}
+
+/// The game's whole surface and the layout it is shown with, for a window that
+/// puts the parts together itself: pixels as `frame_for_window` gives them,
+/// width and height. None when no mod lays the screen out.
+pub fn parts_for_window(cpu: &mut Cpu) -> Option<(*const u8, u32, u32, super::layout::Layout)> {
+    let surface = *cpu.host.draw.surfaces.get(&cpu.host.draw.primary)?;
+    let layout = layout(cpu).filter(|_| surface.bytes == 1)?.clone();
+    let table: Vec<u16> = shown_colors(cpu).iter().map(|c| (c[0] as u16 >> 3) << 11 | (c[1] as u16 >> 2) << 5 | c[2] as u16 >> 3).collect();
+    cpu.host.draw.converted = cpu.bytes(surface.pixels, surface.width * surface.height).iter().map(|&index| table[index as usize]).collect();
+    Some((cpu.host.draw.converted.as_ptr() as *const u8, surface.width, surface.height, layout))
+}
+
+/// How many flips `Draw::layout` lasts after the mod last marked a frame.
+const LAYOUT_FRAMES: u64 = 2;
+
+/// The layout in use: only while the mod still marks frames as drawn for it.
+pub fn layout(cpu: &Cpu) -> Option<&super::layout::Layout> {
+    let draw = &cpu.host.draw;
+    draw.layout.as_ref().filter(|_| draw.frames <= draw.layout_mark + LAYOUT_FRAMES && draw.window_picture.is_none())
+}
+
+/// The size of the picture the window shows, which `host.pointer` is in.
+pub fn picture_size(cpu: &Cpu) -> (u32, u32) {
+    layout(cpu).map_or((super::GAME_WIDTH as u32, super::GAME_HEIGHT as u32), |layout| layout.size)
+}
+
+/// The picture `layout` makes of an 8-bit surface: its size and pixels.
+fn laid_out(cpu: &Cpu, surface: &Surface) -> Option<((u32, u32), Vec<u8>)> {
+    let layout = layout(cpu).filter(|_| surface.bytes == 1)?;
+    Some((layout.size, layout.compose(cpu.bytes(surface.pixels, surface.width * surface.height), surface.width)))
 }
 
 /// Rows of a `.JV` video's picture on the screen: Z's files are 320x200 (the
@@ -414,25 +476,27 @@ const VIDEO_ROWS: u32 = 400;
 /// picture between them isn't: the missions' control bar fills the bottom
 /// rows, and the title and menus fill the screen.
 pub fn video_bar(cpu: &Cpu) -> Option<u32> {
-    if cpu.host.timers.dos || cpu.host.draw.window_picture.is_some() {
+    if cpu.host.timers.dos || cpu.host.draw.window_picture.is_some() || layout(cpu).is_some() {
         return None;
     }
     let surface = cpu.host.draw.surfaces.get(&cpu.host.draw.primary)?;
-    if surface.bytes != 1 || surface.width == 0 || surface.height <= VIDEO_ROWS {
+    // A mod's larger display holds these screens in its top left 640x480.
+    let (width, height) = (surface.width.min(super::GAME_WIDTH as u32), surface.height.min(super::GAME_HEIGHT as u32));
+    if surface.bytes != 1 || surface.width == 0 || height <= VIDEO_ROWS {
         return None;
     }
-    let bar = (surface.height - VIDEO_ROWS) / 2;
+    let bar = (height - VIDEO_ROWS) / 2;
     let playing = cpu.host.files.values().any(|open| open.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jv")));
     if playing {
         return Some(bar);
     }
     let colors = shown_colors(cpu);
     let black = |rows: std::ops::Range<u32>| {
-        let length = (rows.end - rows.start) * surface.width;
-        cpu.bytes(surface.pixels + rows.start * surface.width, length).iter().all(|&i| colors[i as usize] == [0, 0, 0])
+        let mut rows = rows.map(|y| cpu.bytes(surface.pixels + y * surface.width, width));
+        rows.all(|row| row.iter().all(|&i| colors[i as usize] == [0, 0, 0]))
     };
-    let bars_black = black(0..bar) && black(surface.height - bar..surface.height);
-    (bars_black && !black(bar..surface.height - bar)).then_some(bar)
+    let bars_black = black(0..bar) && black(height - bar..height);
+    (bars_black && !black(bar..height - bar)).then_some(bar)
 }
 
 /// The palette on screen: the one set on the primary surface, or grey steps
@@ -618,20 +682,27 @@ pub fn current_frame(cpu: &Cpu) -> Option<(u32, u32, Vec<u8>)> {
         let bytes = pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
         return Some((width as u32, height as u32, bytes));
     }
-    let surface = cpu.host.draw.surfaces.get(&cpu.host.draw.primary)?;
-    if surface.bytes == 1 {
-        let colors = shown_colors(cpu);
-        let indices = cpu.bytes(surface.pixels, surface.width * surface.height);
-        return Some((surface.width, surface.height, indices.iter().flat_map(|&index| colors[index as usize]).collect()));
+    let surface = *cpu.host.draw.surfaces.get(&cpu.host.draw.primary)?;
+    let colors = shown_colors(cpu);
+    if let Some((size, indices)) = laid_out(cpu, &surface) {
+        return Some((size.0, size.1, indices.iter().flat_map(|&index| colors[index as usize]).collect()));
     }
-    let mut pixels = Vec::with_capacity((surface.width * surface.height * 3) as usize);
-    for at in 0..surface.width * surface.height {
-        let value = cpu.r16(surface.pixels + at * 2) as u32;
-        pixels.push(((value >> 11) * 255 / 31) as u8);
-        pixels.push((((value >> 5) & 63) * 255 / 63) as u8);
-        pixels.push(((value & 31) * 255 / 31) as u8);
+    let (width, height) = ((super::GAME_WIDTH as u32).min(surface.width), (super::GAME_HEIGHT as u32).min(surface.height));
+    let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        let row = surface.pixels + y * surface.width * surface.bytes;
+        for x in 0..width {
+            if surface.bytes == 1 {
+                pixels.extend(colors[cpu.r8(row + x) as usize]);
+            } else {
+                let value = cpu.r16(row + x * 2) as u32;
+                pixels.push(((value >> 11) * 255 / 31) as u8);
+                pixels.push((((value >> 5) & 63) * 255 / 63) as u8);
+                pixels.push(((value & 31) * 255 / 31) as u8);
+            }
+        }
     }
-    Some((surface.width, surface.height, pixels))
+    Some((width, height, pixels))
 }
 
 pub fn find(name: &str) -> Option<GuestFn> {
@@ -676,7 +747,7 @@ mod tests {
 
     fn open_video(cpu: &mut Cpu) {
         let file = super::super::FileData::Memory(std::io::Cursor::new(Vec::new()));
-        cpu.host.files.insert(7, super::super::OpenFile { file, path: "CUTS/E_DWINT2.JV".into() });
+        cpu.host.files.insert(7, super::super::OpenFile::new(file, "CUTS/E_DWINT2.JV".into()));
     }
 
     #[test]

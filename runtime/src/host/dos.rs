@@ -17,6 +17,7 @@
 //! error, so gaps show up as they're met, as missing imports do for Windows.
 
 use crate::cpu::Cpu;
+use recomp_host::file_dates::Found;
 use std::collections::HashMap;
 
 /// The flat selector of code, data and stack, based at 0.
@@ -43,7 +44,7 @@ pub struct Dos {
     /// Where `find first` writes what it found (DOS's disk transfer area).
     transfer_area: u32,
     /// What `find first` found and `find next` hands out.
-    found: Vec<(String, bool, u64)>,
+    found: Vec<Found>,
     /// Interrupt handlers the program set: selector and offset.
     pub vectors: HashMap<u8, (u16, u32)>,
     /// Where the next DOS memory block goes.
@@ -135,6 +136,10 @@ const PATH_NOT_FOUND: u32 = 3;
 const ACCESS_DENIED: u32 = 5;
 const BAD_HANDLE: u32 = 6;
 const NO_MORE_FILES: u32 = 0x12;
+/// A write that failed for another reason than a full disk.
+const WRITE_FAULT: u32 = 0x1d;
+/// DPMI's error code for a memory block it can't give: physical memory unavailable.
+const NO_MEMORY: u32 = 0x8013;
 const FIRST_HANDLE: u16 = 5;
 
 fn new_handle(cpu: &mut Cpu, host: u32) -> u32 {
@@ -160,6 +165,17 @@ fn open(cpu: &mut Cpu, create: bool) -> Result<u32, u32> {
     Ok(new_handle(cpu, host))
 }
 
+/// A write of 0 bytes ends the file at its position. The C library's "create" (`0x9df22`)
+/// opens a file that's there and empties it this way, so an emptied file counts as made
+/// anew: every save goes into a slot file that exists already.
+fn cut_here(cpu: &mut Cpu, host: u32) {
+    use std::io::Seek;
+    let Some(open) = cpu.host.files.get_mut(&host) else { return };
+    let Ok(position) = open.file.stream_position() else { return };
+    open.file.set_len(position);
+    open.created |= position == 0;
+}
+
 fn host_handle(cpu: &Cpu) -> Option<u32> {
     cpu.host.dos.handles.get(&(cpu.ebx as u16)).copied()
 }
@@ -175,7 +191,10 @@ fn seek(cpu: &mut Cpu) -> Result<u32, u32> {
         _ => SeekFrom::End(distance),
     };
     let open = cpu.host.files.get_mut(&handle).ok_or(BAD_HANDLE)?;
-    let position = open.file.seek(target).map_err(|_| BAD_HANDLE)? as u32;
+    let reached = open.file.seek(target).map_err(|_| BAD_HANDLE)?;
+    // For the log line of a refused allocation (`Cpu::refuse`).
+    cpu.note_file_step(crate::host::FileStep { seek: true, handle, position: reached, asked: 0, came: 0 });
+    let position = reached as u32;
     cpu.edx = (cpu.edx & !0xffff) | position >> 16;
     Ok(position & 0xffff)
 }
@@ -187,26 +206,27 @@ fn find(cpu: &mut Cpu, first: bool) -> Result<u32, u32> {
         let (folder, mask) = pattern.rsplit_once('/').unwrap_or(("", &pattern));
         let directories = cpu.ecx & 0x10 != 0;
         let path = super::kernel32::host_path(cpu, if folder.is_empty() { "." } else { folder });
-        let mut found: Vec<(String, bool, u64)> = std::fs::read_dir(path)
+        let mut found: Vec<Found> = std::fs::read_dir(path)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name().to_string_lossy().to_uppercase();
                 let metadata = entry.metadata().ok()?;
-                (matches(mask, &name) && (directories || !metadata.is_dir())).then_some((name, metadata.is_dir(), metadata.len()))
+                (matches(mask, &name) && (directories || !metadata.is_dir())).then(|| Found::new(name, &metadata))
             })
             .collect();
         found.sort();
         found.reverse();
         cpu.host.dos.found = found;
     }
-    let (name, directory, size) = cpu.host.dos.found.pop().ok_or(if first { FILE_NOT_FOUND } else { NO_MORE_FILES })?;
+    let file = cpu.host.dos.found.pop().ok_or(if first { FILE_NOT_FOUND } else { NO_MORE_FILES })?;
     let area = cpu.host.dos.transfer_area;
-    cpu.fill(area, 43, 0);
-    cpu.w8(area + 0x15, if directory { 0x10 } else { 0x20 });
-    cpu.w32(area + 0x1a, size as u32);
-    cpu.write_string(area + 0x1e, &name);
+    cpu.fill(area, Found::DOS_SIZE, 0);
+    for (place, byte) in file.dos_record().into_iter().enumerate() {
+        cpu.w8(area + place as u32, byte);
+    }
+    cpu.write_string(area + Found::DOS_NAME as u32, &file.name);
     Ok(0)
 }
 
@@ -334,6 +354,13 @@ fn dpmi_call(cpu: &mut Cpu, ax: u32) -> bool {
         0x0501 => {
             let size = bx << 16 | cx;
             let block = cpu.allocate(size);
+            // Refused (too big for the heap, logged): as DOS/4GW answers, never a fill
+            // from address 0.
+            if block == 0 {
+                set_ax(cpu, NO_MEMORY);
+                cpu.cf = true;
+                return true;
+            }
             cpu.fill(block, size, 0);
             let (high, low) = split(block);
             cpu.ebx = (cpu.ebx & !0xffff) | high;
@@ -345,6 +372,12 @@ fn dpmi_call(cpu: &mut Cpu, ax: u32) -> bool {
         0x0503 => {
             let (size, old) = (bx << 16 | cx, (cpu.esi & 0xffff) << 16 | cpu.edi & 0xffff);
             let block = cpu.allocate(size);
+            // Refused: the old block stays as it was.
+            if block == 0 {
+                set_ax(cpu, NO_MEMORY);
+                cpu.cf = true;
+                return true;
+            }
             let keep = cpu.r32(old.wrapping_sub(12)).min(size);
             let data = cpu.bytes(old, keep).to_vec();
             cpu.bytes_mut(block, keep).copy_from_slice(&data);
@@ -536,7 +569,7 @@ fn dos_call(cpu: &mut Cpu, ah: u32) -> bool {
         0x3e => {
             let outcome = match cpu.host.dos.handles.remove(&(cpu.ebx as u16)) {
                 Some(host) => {
-                    cpu.host.files.remove(&host);
+                    super::kernel32::close_file(cpu, host);
                     Ok(cpu.eax)
                 }
                 None if (cpu.ebx as u16) < FIRST_HANDLE => Ok(cpu.eax),
@@ -560,14 +593,23 @@ fn dos_call(cpu: &mut Cpu, ah: u32) -> bool {
             result(cpu, outcome);
         }
         0x40 => {
-            let data = cpu.bytes(at(cpu, DS, cpu.edx), cpu.ecx).to_vec();
+            let (source, size) = (at(cpu, DS, cpu.edx), cpu.ecx);
             let outcome = match host_handle(cpu) {
-                Some(host) => match cpu.host.files.get_mut(&host) {
-                    Some(open) => open.file.write_all(&data).map(|_| data.len() as u32).map_err(|_| BAD_HANDLE),
-                    None => Err(BAD_HANDLE),
-                },
+                Some(host) if size == 0 && cpu.host.files.contains_key(&host) => {
+                    cut_here(cpu, host);
+                    Ok(0)
+                }
+                Some(host) if cpu.host.files.contains_key(&host) => {
+                    // A full disk: fewer bytes written and no error, as DOS says it.
+                    match super::kernel32::write_file(cpu, host, source, size) {
+                        (count, None | Some(super::kernel32::ERROR_DISK_FULL)) => Ok(count),
+                        (_, Some(_)) => Err(WRITE_FAULT),
+                    }
+                }
+                Some(_) => Err(BAD_HANDLE),
                 // Standard output and error go to the log.
                 None if (cpu.ebx as u16) < FIRST_HANDLE => {
+                    let data = cpu.bytes(source, size).to_vec();
                     print!("{}", String::from_utf8_lossy(&data));
                     Ok(data.len() as u32)
                 }
@@ -800,5 +842,119 @@ pub fn interrupt(cpu: &mut Cpu, number: u8) {
         }
         (0x16, 0x01 | 0x11, _) => cpu.zf = true,
         _ => panic!("the runtime doesn't have int {number:02x}h with ah={ah:02x} (ax={ax:04x}) yet"),
+    }
+}
+
+#[cfg(test)]
+mod protection_tests {
+    use super::*;
+
+    /// DPMI 0501h, BX:CX bytes: a size the heap can't hold fails with the carry set, and
+    /// nothing is filled.
+    #[test]
+    fn dpmi_refuses_a_block_too_big_for_the_heap() {
+        let mut cpu = crate::cpu::test_cpu();
+        (cpu.ebx, cpu.ecx) = (0xffff, 0xfff8);
+        assert!(dpmi_call(&mut cpu, 0x0501));
+        assert!(cpu.cf);
+        assert_eq!(cpu.eax & 0xffff, NO_MEMORY);
+        (cpu.ebx, cpu.ecx) = (0, 0x1000);
+        assert!(dpmi_call(&mut cpu, 0x0501));
+        assert!(!cpu.cf);
+    }
+
+    /// The DOS program's calls for a save into a slot that exists: open, a write of 0 bytes
+    /// to empty it, write, close.
+    #[test]
+    fn a_dos_save_into_an_existing_slot_replaces_all_of_it_or_is_deleted() {
+        const NAME: u32 = 0x2000;
+        const DATA: u32 = 0x10_0000;
+        const READ_WRITE: u32 = 2;
+        let folder = std::env::temp_dir().join(format!("recomp-dos-slot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let slot = folder.join("SAVE1.Z");
+        std::fs::write(&slot, [7; 43]).unwrap();
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.folder = folder.clone();
+        cpu.host.dos.dos_mode = true;
+        cpu.write_string(NAME, "SAVE1.Z");
+        for (room, left) in [(None, Some(8)), (Some(5), None)] {
+            cpu.host.script.disk_room = room;
+            (cpu.eax, cpu.edx) = (READ_WRITE, NAME);
+            cpu.ebx = open(&mut cpu, false).unwrap();
+            for size in [0, 8] {
+                (cpu.edx, cpu.ecx) = (DATA, size);
+                assert!(dos_call(&mut cpu, 0x40));
+                assert_eq!((cpu.eax, cpu.cf), (size, false));
+            }
+            assert!(dos_call(&mut cpu, 0x3e));
+            assert_eq!(std::fs::metadata(&slot).ok().map(|file| file.len()), left);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The same for a file that isn't there yet: create, write, close.
+    #[test]
+    fn a_dos_save_cut_off_by_a_full_disk_is_deleted_and_the_game_goes_on() {
+        const NAME: u32 = 0x2000;
+        const DATA: u32 = 0x10_0000;
+        let folder = std::env::temp_dir().join(format!("recomp-dos-cut-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.folder = folder.clone();
+        cpu.host.dos.dos_mode = true;
+        cpu.write_string(NAME, "SAVE1.Z");
+        cpu.edx = NAME;
+        cpu.ebx = open(&mut cpu, true).unwrap();
+        assert!(folder.join("SAVE1.Z").exists());
+        cpu.host.script.disk_room = Some(10);
+        for _ in 0..2 {
+            (cpu.edx, cpu.ecx) = (DATA, 8);
+            assert!(dos_call(&mut cpu, 0x40));
+            assert_eq!((cpu.eax, cpu.cf), (8, false));
+        }
+        assert!(dos_call(&mut cpu, 0x3e));
+        assert!(!folder.join("SAVE1.Z").exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod file_date_tests {
+    use super::*;
+    use recomp_host::file_dates;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// Until 2026-12-22 every file had a date of 0 here, so Lands of Lore II listed its
+    /// saves by name and not with the newest first.
+    #[test]
+    fn a_search_reports_when_a_file_was_written() {
+        // The time, the date and the name in what DOS writes to the transfer area.
+        const TIME: u32 = 0x16;
+        const DATE: u32 = 0x18;
+        const NAME: u32 = 0x1e;
+        const PATTERN: u32 = 0x2000;
+        const AREA: u32 = 0x3000;
+        let folder = std::env::temp_dir().join(format!("recomp-dos-dates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("SAVE")).unwrap();
+        let saves = [("SG.1", 1_010_000_000), ("SG.2", 1_797_768_000)].map(|(name, seconds)| (name, UNIX_EPOCH + Duration::from_secs(seconds)));
+        for (name, written) in saves {
+            std::fs::File::create(folder.join("SAVE").join(name)).unwrap().set_modified(written).unwrap();
+        }
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.host.folder = folder.clone();
+        cpu.host.dos.transfer_area = AREA;
+        cpu.write_string(PATTERN, "SAVE\\SG.*");
+        cpu.edx = PATTERN;
+        for (index, (name, written)) in saves.into_iter().enumerate() {
+            assert_eq!(find(&mut cpu, index == 0), Ok(0));
+            let (time, date) = file_dates::dos(written);
+            assert_eq!(cpu.string(AREA + NAME), name);
+            assert_eq!((cpu.r16(AREA + TIME) as u16, cpu.r16(AREA + DATE) as u16), (time, date), "{name}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

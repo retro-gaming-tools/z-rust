@@ -2,8 +2,8 @@
 //! player can move in the launcher's "Hotkeys..." page when one clashes with a key the game
 //! uses. The choices are kept in `settings.ini` as `hotkey.NAME=KEY`.
 //!
-//! Every runtime copy has this file. Only `HOTKEYS` and the index constants differ: they list
-//! the keys that port's runtime handles. The rest is the same everywhere.
+//! Every runtime copy has this file. Only `HOTKEYS`, `MOVED` and the index constants differ:
+//! they list the keys that port's runtime handles. The rest is the same everywhere.
 
 use std::sync::Mutex;
 
@@ -23,17 +23,42 @@ const fn f(number: u32) -> u32 {
     KEY_F1 + number - 1
 }
 
-pub const VSYNC: usize = 0;
-pub const STATS: usize = 1;
-pub const FULLSCREEN: usize = 2;
+pub const STATS: usize = 0;
+pub const FULLSCREEN: usize = 1;
+pub const VSYNC: usize = 2;
 
 // In the order of their default keys, which is the order of the launcher's rows (user,
 // 2026-12-11: "order the rows in hotkeys by key"; `hotkeys_are_listed_in_key_order`).
 pub const HOTKEYS: &[Hotkey] = &[
-    Hotkey { name: "vsync", label: "VSync", default: f(7), to_game: false },
     Hotkey { name: "stats", label: "Frame counter", default: f(10), to_game: false },
     Hotkey { name: "fullscreen", label: "Fullscreen", default: f(11), to_game: false },
+    // Not F7 as in other ports: the Windows version keeps four places on the map on F6 to F9.
+    // F12 is the only function key that neither the game nor the port uses.
+    Hotkey { name: "vsync", label: "VSync", default: f(12), to_game: false },
 ];
+
+/// Defaults of earlier versions that covered a key of the game. Every start saves all keys,
+/// so an old `settings.ini` holds them without the player having chosen them: they count as
+/// not set, and the hotkey gets its new default.
+const MOVED: &[(usize, u32)] = &[(VSYNC, f(7))];
+
+/// Marks a key in `settings.ini` that is in `MOVED` but was chosen since. An earlier version
+/// doesn't know the mark and takes its own default, which is that same key.
+const CHOSEN_MARK: &str = "chosen:";
+
+/// The key a line of `settings.ini` gives a hotkey; `None` leaves it as it is.
+fn key_from_setting(index: usize, value: &str) -> Option<u32> {
+    if let Some(chosen) = value.strip_prefix(CHOSEN_MARK) {
+        return from_name(chosen);
+    }
+    from_name(value).filter(|key| !MOVED.contains(&(index, *key)))
+}
+
+/// What `settings.ini` keeps for a hotkey's key.
+fn setting_value(index: usize, key: u32) -> String {
+    let mark = if MOVED.contains(&(index, key)) { CHOSEN_MARK } else { "" };
+    format!("{mark}{}", saved_name(key))
+}
 
 /// The keys chosen, one per hotkey; empty until something is loaded or chosen.
 static CHOSEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -110,15 +135,17 @@ pub fn reset() {
 /// Reads one `settings.ini` line's key and value; true when it was a hotkey's.
 pub fn read_setting(name: &str, value: &str) -> bool {
     let Some(name) = name.strip_prefix("hotkey.") else { return false };
-    if let (Some(index), Some(key)) = (HOTKEYS.iter().position(|hotkey| hotkey.name == name), from_name(value.trim())) {
-        set(index, key);
+    if let Some(index) = HOTKEYS.iter().position(|hotkey| hotkey.name == name) {
+        if let Some(key) = key_from_setting(index, value.trim()) {
+            set(index, key);
+        }
     }
     true
 }
 
 /// The lines `settings.ini` keeps, one per hotkey.
 pub fn setting_lines() -> String {
-    HOTKEYS.iter().zip(all()).map(|(hotkey, key)| format!("hotkey.{}={}\n", hotkey.name, saved_name(key))).collect()
+    HOTKEYS.iter().zip(all()).enumerate().map(|(index, (hotkey, key))| format!("hotkey.{}={}\n", hotkey.name, setting_value(index, key))).collect()
 }
 
 /// A key's name as saved: `none`, `pad:LB` for a controller button, `F10`, a letter or digit,
@@ -182,14 +209,47 @@ pub fn display_name(key: u32) -> String {
     }
 }
 
+/// The chosen keys are one global list, and the tests run in parallel: a test that sets, resets
+/// or reads them holds this lock, or another one changes the list under it (found in Discworld
+/// Noir, 2026-12-20; it failed a smoke check of Z on 2026-12-28). A test that loads or saves the
+/// launcher's settings must hold it too, as that reads and sets the list.
+#[cfg(test)]
+pub(crate) fn list_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LIST: Mutex<()> = Mutex::new(());
+    // A test that failed while holding it must not fail every other one too.
+    LIST.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn vsync_has_its_own_key() {
-        assert_eq!((HOTKEYS[VSYNC].name, HOTKEYS[VSYNC].default), ("vsync", f(7)));
-        assert_eq!(HOTKEYS.iter().filter(|hotkey| hotkey.default == f(7)).count(), 1);
+        assert_eq!((HOTKEYS[VSYNC].name, HOTKEYS[VSYNC].default), ("vsync", f(12)));
+        assert_eq!(HOTKEYS.iter().filter(|hotkey| hotkey.default == f(12)).count(), 1);
+    }
+
+    #[test]
+    fn no_default_covers_a_key_of_the_game() {
+        // F1 to F5 in both versions, F6 to F9 in the Windows one (docs/original-engine.md).
+        // F10 opens Multiplayer there, which the port doesn't have.
+        for number in 1..=9 {
+            assert!(HOTKEYS.iter().all(|hotkey| hotkey.default != f(number)), "F{number}");
+        }
+    }
+
+    #[test]
+    fn an_old_default_in_the_settings_gives_way_to_the_new_one() {
+        assert_eq!(key_from_setting(VSYNC, "F7"), None);
+        // Keys the player chose stay, also F7 when chosen since.
+        assert_eq!(key_from_setting(VSYNC, "F8"), Some(f(8)));
+        assert_eq!(key_from_setting(VSYNC, "none"), Some(NONE));
+        assert_eq!(setting_value(VSYNC, f(7)), "chosen:F7");
+        assert_eq!(key_from_setting(VSYNC, "chosen:F7"), Some(f(7)));
+        assert_eq!(setting_value(VSYNC, f(12)), "F12");
+        // An earlier version can't read the mark, and falls back to its default, F7.
+        assert_eq!(from_name("chosen:F7"), None);
     }
 
     #[test]
@@ -221,6 +281,7 @@ mod tests {
 
     #[test]
     fn a_controller_button_is_a_hotkey() {
+        let _list = list_lock();
         reset();
         set(FULLSCREEN, pad(4));
         assert_eq!(action(pad(4)), Some(FULLSCREEN));
@@ -234,6 +295,7 @@ mod tests {
 
     #[test]
     fn a_hotkey_can_be_turned_off() {
+        let _list = list_lock();
         reset();
         set(FULLSCREEN, NONE);
         set(STATS, NONE);
@@ -249,6 +311,7 @@ mod tests {
 
     #[test]
     fn keys_never_share_and_save() {
+        let _list = list_lock();
         reset();
         // Giving the frame counter the fullscreen key swaps the two.
         set(STATS, f(11));

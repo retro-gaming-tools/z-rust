@@ -15,6 +15,13 @@ fn crashing_child() {
     if kind == "panic" {
         panic!("the launcher broke");
     }
+    #[cfg(target_os = "linux")]
+    if kind == "null" {
+        // The game writes through a NULL pointer.
+        let memory = crate::sys::reserve_memory();
+        crate::sys::protect_null_page(memory);
+        unsafe { memory.add(0x10).write_volatile(1) };
+    }
     std::process::abort();
 }
 
@@ -43,6 +50,16 @@ fn log_after(kind: &str) -> String {
 fn a_launcher_panic_is_logged_with_its_steps() {
     let log = log_after("panic");
     for wanted in ["Test 1.2, on ", "launcher: picked /some/disc.cue", "the launcher broke", "crash_tests.rs", "backtrace:"] {
+        assert!(log.contains(wanted), "{wanted} isn't in:\n{log}");
+    }
+}
+
+/// The player sends this file, so the crash report has to be in it, not only on the console.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_write_through_null_leaves_its_report_in_the_log() {
+    let log = log_after("null");
+    for wanted in ["launcher: picked /some/disc.cue", "the runtime crashed: bad memory access", "guest address 0x0000000000000010", "NULL pointer", "in thread "] {
         assert!(log.contains(wanted), "{wanted} isn't in:\n{log}");
     }
 }

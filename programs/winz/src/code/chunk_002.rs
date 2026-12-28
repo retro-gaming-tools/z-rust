@@ -3297,7 +3297,7 @@ pub fn f_004173ce(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_004173cf(cpu: &mut Cpu) {
+pub fn o_004173cf(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x4173cf); }
  let mut pc: u32 = 0x4173cf;
  loop { match pc {
@@ -3847,7 +3847,7 @@ pub fn f_0041786f(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_00417874(cpu: &mut Cpu) {
+pub fn o_00417874(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x417874); }
  let mut pc: u32 = 0x417874;
  loop { match pc {
@@ -3901,10 +3901,9 @@ pub fn f_00417874(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_0041795c(cpu: &mut Cpu) { if cpu.profiling { cpu.hit(0x41795c); } r_0041795c(cpu, 0x41795c); }
-pub fn f_00417972(cpu: &mut Cpu) { if cpu.profiling { cpu.hit(0x417972); } r_0041795c(cpu, 0x417972); }
-fn r_0041795c(cpu: &mut Cpu, start: u32) {
- let mut pc: u32 = start;
+pub fn o_0041795c(cpu: &mut Cpu) {
+ if cpu.profiling { cpu.hit(0x41795c); }
+ let mut pc: u32 = 0x41795c;
  loop { match pc {
  0x41795c => {
   { cpu.sub8(cpu.r8(0x581a16u32), 0x0u8); }
@@ -3922,6 +3921,78 @@ fn r_0041795c(cpu: &mut Cpu, start: u32) {
   if !cpu.zf { pc = 0x417a82; continue; }
   pc = 0x417991; continue;
  }
+ 0x417991 => {
+  { let v: u16 = 0x1c6u16; cpu.w16(0x4acba6u32, v); }
+  { let v: u16 = 0x1deu16; cpu.w16(0x4acbaau32, v); }
+  { let v: u16 = 0x1c6u16; cpu.w16(0x4acbc2u32, v); }
+  { let v: u16 = 0x1deu16; cpu.w16(0x4acbc6u32, v); }
+  { let v: u16 = 0x1c6u16; cpu.w16(0x4acbdeu32, v); }
+  { let v: u16 = 0x1deu16; cpu.w16(0x4acbe2u32, v); }
+  { let v: u16 = 0x1c6u16; cpu.w16(0x4acbfau32, v); }
+  { let v: u16 = 0x1deu16; cpu.w16(0x4acbfeu32, v); }
+  { let v: u16 = 0x1c6u16; cpu.w16(0x4acc16u32, v); }
+  { let v: u16 = 0x1deu16; cpu.w16(0x4acc1au32, v); }
+  { let v: u16 = 0x1c6u16; cpu.w16(0x4acc32u32, v); }
+  { let v: u16 = 0x1deu16; cpu.w16(0x4acc36u32, v); }
+  { let v: u16 = 0x1deu16; cpu.w16(0x4acc86u32, v); }
+  { let v: u16 = 0x1e0u16; cpu.w16(0x4acc8au32, v); }
+  { let v: u16 = 0x1e0u16; cpu.w16(0x4acca6u32, v); }
+  { let v: u16 = 0x1e0u16; cpu.w16(0x4accc2u32, v); }
+  { let v: u16 = 0x1c0u16; cpu.w16(0x4acb1eu32, v); }
+  { let v: u16 = 0x1e0u16; cpu.w16(0x4acd6au32, v); }
+  { let v: u16 = 0x1e0u16; cpu.w16(0x4acb02u32, v); }
+  { let v: u16 = 0x1deu16; cpu.w16(0x4accf6u32, v); }
+  { let v: u16 = 0x1e0u16; cpu.w16(0x4accfau32, v); }
+  { let v: u16 = 0x1e0u16; cpu.w16(0x4acd16u32, v); }
+  { let v: u16 = 0x1e0u16; cpu.w16(0x4acd32u32, v); }
+  { let v: u16 = 0x1c6u16; cpu.w16(0x4acc4eu32, v); }
+  { let v: u16 = 0x1deu16; cpu.w16(0x4acc52u32, v); }
+  { let v: u16 = 0x1c0u16; cpu.w16(0x4acae6u32, v); }
+  { let v: u32 = cpu.pop(); cpu.edi = v; }
+  { let v: u32 = cpu.pop(); cpu.eax = v; }
+  pc = 0x417b6e; continue;
+ }
+ 0x417a82 => {
+  { let v: u16 = 0x176u16; cpu.w16(0x4acba6u32, v); }
+  { let v: u16 = 0x18eu16; cpu.w16(0x4acbaau32, v); }
+  { let v: u16 = 0x176u16; cpu.w16(0x4acbc2u32, v); }
+  { let v: u16 = 0x18eu16; cpu.w16(0x4acbc6u32, v); }
+  { let v: u16 = 0x176u16; cpu.w16(0x4acbdeu32, v); }
+  { let v: u16 = 0x18eu16; cpu.w16(0x4acbe2u32, v); }
+  { let v: u16 = 0x176u16; cpu.w16(0x4acbfau32, v); }
+  { let v: u16 = 0x18eu16; cpu.w16(0x4acbfeu32, v); }
+  { let v: u16 = 0x176u16; cpu.w16(0x4acc16u32, v); }
+  { let v: u16 = 0x18eu16; cpu.w16(0x4acc1au32, v); }
+  { let v: u16 = 0x176u16; cpu.w16(0x4acc32u32, v); }
+  { let v: u16 = 0x18eu16; cpu.w16(0x4acc36u32, v); }
+  { let v: u16 = 0x18eu16; cpu.w16(0x4acc86u32, v); }
+  { let v: u16 = 0x190u16; cpu.w16(0x4acc8au32, v); }
+  { let v: u16 = 0x190u16; cpu.w16(0x4acca6u32, v); }
+  { let v: u16 = 0x190u16; cpu.w16(0x4acd6au32, v); }
+  { let v: u16 = 0x190u16; cpu.w16(0x4acb02u32, v); }
+  { let v: u16 = 0x190u16; cpu.w16(0x4accc2u32, v); }
+  { let v: u16 = 0x170u16; cpu.w16(0x4acb1eu32, v); }
+  { let v: u16 = 0x18eu16; cpu.w16(0x4accf6u32, v); }
+  { let v: u16 = 0x190u16; cpu.w16(0x4accfau32, v); }
+  { let v: u16 = 0x190u16; cpu.w16(0x4acd16u32, v); }
+  { let v: u16 = 0x190u16; cpu.w16(0x4acd32u32, v); }
+  { let v: u16 = 0x176u16; cpu.w16(0x4acc4eu32, v); }
+  { let v: u16 = 0x18eu16; cpu.w16(0x4acc52u32, v); }
+  { let v: u16 = 0x170u16; cpu.w16(0x4acae6u32, v); }
+  { let v: u32 = cpu.pop(); cpu.edi = v; }
+  { let v: u32 = cpu.pop(); cpu.eax = v; }
+  pc = 0x417b6e; continue;
+ }
+ 0x417b6e => {
+  cpu.returned_to = cpu.r32(cpu.esp); cpu.esp = cpu.esp.wrapping_add(4);  return;
+ }
+ _ => { cpu.call(pc); return; }
+ } }
+}
+pub fn f_00417972(cpu: &mut Cpu) {
+ if cpu.profiling { cpu.hit(0x417972); }
+ let mut pc: u32 = 0x417972;
+ loop { match pc {
  0x417972 => {
   { let v: u8 = cpu.r8(0x0u32.wrapping_add(cpu.eax)).wrapping_add((cpu.eax as u8)); cpu.w8(0x0u32.wrapping_add(cpu.eax), v); }
   { let v: u8 = cpu.r8(0x64u32.wrapping_add(cpu.ebx)).wrapping_add(((cpu.ebx >> 8) as u8)); cpu.w8(0x64u32.wrapping_add(cpu.ebx), v); }
@@ -4465,7 +4536,7 @@ pub fn f_00417eab(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_00417eb0(cpu: &mut Cpu) {
+pub fn o_00417eb0(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x417eb0); }
  let mut pc: u32 = 0x417eb0;
  loop { match pc {
@@ -4672,7 +4743,7 @@ pub fn f_0041801b(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_0041808c(cpu: &mut Cpu) {
+pub fn o_0041808c(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x41808c); }
  let mut pc: u32 = 0x41808c;
  loop { match pc {
@@ -6180,7 +6251,7 @@ pub fn f_004181a0(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_00418237(cpu: &mut Cpu) {
+pub fn o_00418237(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x418237); }
  let mut pc: u32 = 0x418237;
  loop { match pc {
@@ -6310,7 +6381,7 @@ pub fn f_0041840f(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_0041843d(cpu: &mut Cpu) {
+pub fn o_0041843d(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x41843d); }
  let mut pc: u32 = 0x41843d;
  loop { match pc {
@@ -7212,7 +7283,7 @@ pub fn f_00418bd9(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_00418beb(cpu: &mut Cpu) {
+pub fn o_00418beb(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x418beb); }
  let mut pc: u32 = 0x418beb;
  loop { match pc {
@@ -7236,7 +7307,7 @@ pub fn f_00418beb(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_00418c13(cpu: &mut Cpu) {
+pub fn o_00418c13(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x418c13); }
  let mut pc: u32 = 0x418c13;
  loop { match pc {
@@ -7926,7 +7997,7 @@ pub fn f_00419cf0(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_00419d49(cpu: &mut Cpu) {
+pub fn o_00419d49(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x419d49); }
  let mut pc: u32 = 0x419d49;
  loop { match pc {
@@ -8091,10 +8162,9 @@ pub fn f_00419f25(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_00419f96(cpu: &mut Cpu) { if cpu.profiling { cpu.hit(0x419f96); } r_00419f96(cpu, 0x419f96); }
-pub fn f_0041a000(cpu: &mut Cpu) { if cpu.profiling { cpu.hit(0x41a000); } r_00419f96(cpu, 0x41a000); }
-fn r_00419f96(cpu: &mut Cpu, start: u32) {
- let mut pc: u32 = start;
+pub fn o_00419f96(cpu: &mut Cpu) {
+ if cpu.profiling { cpu.hit(0x419f96); }
+ let mut pc: u32 = 0x419f96;
  loop { match pc {
  0x419f96 => {
   cpu.push(0x419f9b); f_0041a249(cpu); if cpu.returned_to != 0x419f9b { return; }
@@ -8128,6 +8198,16 @@ fn r_00419f96(cpu: &mut Cpu, start: u32) {
   cpu.push(0x41a021); f_00413337(cpu); if cpu.returned_to != 0x41a021 { return; }
   pc = 0x41a021; continue;
  }
+ 0x41a021 => {
+  cpu.returned_to = cpu.r32(cpu.esp); cpu.esp = cpu.esp.wrapping_add(4);  return;
+ }
+ _ => { cpu.call(pc); return; }
+ } }
+}
+pub fn f_0041a000(cpu: &mut Cpu) {
+ if cpu.profiling { cpu.hit(0x41a000); }
+ let mut pc: u32 = 0x41a000;
+ loop { match pc {
  0x41a000 => {
   { let v: u8 = cpu.sub8(cpu.r8(0x0u32.wrapping_add(cpu.ecx)), (cpu.ebx as u8)); cpu.w8(0x0u32.wrapping_add(cpu.ecx), v); }
   { let v: u32 = cpu.eax; cpu.w32(0x4d68c0u32, v); }
@@ -8136,9 +8216,6 @@ fn r_00419f96(cpu: &mut Cpu, start: u32) {
   { let v: u32 = cpu.r32(0x59287au32); cpu.eax = v; }
   { let v: u32 = cpu.eax; cpu.w32(0x4d68c8u32, v); }
   cpu.push(0x41a021); f_00413337(cpu); if cpu.returned_to != 0x41a021 { return; }
-  pc = 0x41a021; continue;
- }
- 0x41a021 => {
   cpu.returned_to = cpu.r32(cpu.esp); cpu.esp = cpu.esp.wrapping_add(4);  return;
  }
  _ => { cpu.call(pc); return; }
@@ -10186,7 +10263,7 @@ pub fn f_0041b2d4(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_0041b2d5(cpu: &mut Cpu) {
+pub fn o_0041b2d5(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x41b2d5); }
  let mut pc: u32 = 0x41b2d5;
  loop { match pc {
@@ -10400,7 +10477,7 @@ pub fn f_0041b41d(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_0041b447(cpu: &mut Cpu) {
+pub fn o_0041b447(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x41b447); }
  let mut pc: u32 = 0x41b447;
  loop { match pc {
@@ -14554,7 +14631,7 @@ pub fn f_0041c266(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_0041c26e(cpu: &mut Cpu) {
+pub fn o_0041c26e(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x41c26e); }
  let mut pc: u32 = 0x41c26e;
  loop { match pc {
@@ -14718,7 +14795,7 @@ pub fn f_0041c31d(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_0041c458(cpu: &mut Cpu) {
+pub fn o_0041c458(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x41c458); }
  let mut pc: u32 = 0x41c458;
  loop { match pc {
@@ -14786,7 +14863,7 @@ pub fn f_0041c458(cpu: &mut Cpu) {
  _ => { cpu.call(pc); return; }
  } }
 }
-pub fn f_0041c4ca(cpu: &mut Cpu) {
+pub fn o_0041c4ca(cpu: &mut Cpu) {
  if cpu.profiling { cpu.hit(0x41c4ca); }
  let mut pc: u32 = 0x41c4ca;
  loop { match pc {

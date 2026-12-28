@@ -33,18 +33,24 @@ const MOVED_Y: u32 = 0x5eca20;
 const UNITS_PER_PIXEL: i32 = 4;
 
 pub fn f_00402a10(cpu: &mut Cpu) {
+    super::hires::keep_layout(cpu);
     let before = (cpu.r32(X) as i32, cpu.r32(Y) as i32);
     let put = *PUT.lock().unwrap();
     if put.is_some_and(|put| put != before) {
         let to_pixel = |value: i32| (value.max(0) / UNITS_PER_PIXEL) as u32;
-        recomp_runtime::host::video::set_cursor(cpu, to_pixel(before.0), to_pixel(before.1));
+        let (x, y) = super::hires::to_picture(cpu, (to_pixel(before.0), to_pixel(before.1)));
+        recomp_runtime::host::video::set_cursor(cpu, x, y);
     }
     o_00402a10(cpu);
     if cpu.eax == 0 {
         return; // There is no mouse device yet.
     }
-    let (pointer_x, pointer_y) = cpu.host.pointer;
-    let limit = |cpu: &Cpu, value: u32, (low, high): (u32, u32)| (value as i32 * UNITS_PER_PIXEL).clamp(cpu.r32(low) as i32, cpu.r32(high) as i32);
+    let (pointer_x, pointer_y) = super::hires::to_game(cpu, cpu.host.pointer);
+    let larger = super::hires::larger(cpu);
+    let limit = |cpu: &Cpu, value: u32, (low, high): (u32, u32)| {
+        let value = value as i32 * UNITS_PER_PIXEL;
+        if larger { value } else { value.clamp(cpu.r32(low) as i32, cpu.r32(high) as i32) }
+    };
     let x = limit(cpu, pointer_x, X_LIMITS);
     let y = limit(cpu, pointer_y, Y_LIMITS);
     cpu.w32(X, x as u32);
